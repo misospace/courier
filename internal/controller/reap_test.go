@@ -923,9 +923,12 @@ func TestReapFailedHoldsWhenAnnotationAppearsBeforeDelete(t *testing.T) {
 				return nil
 			}
 			reads++
-			if reads == 1 {
-				// The reconcile's initial read: the annotation is not
-				// there yet.
+			if reads != 2 {
+				// The reconcile's initial read and every later read: the
+				// annotation either is not there yet or was already landed
+				// once below. Re-landing it on every read would rewrite the
+				// object under each resource-version-fenced status patch, so
+				// the race is simulated as a single landing.
 				return nil
 			}
 			// The snapshot was already taken: the operator's annotation

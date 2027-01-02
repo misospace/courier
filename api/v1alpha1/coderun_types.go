@@ -48,6 +48,28 @@ const SoftStopAnnotation = "courier.misospace.dev/soft-stop"
 // or settled is a no-op, and re-requesting requires a fresh value.
 const RetryAnnotation = "courier.misospace.dev/retry"
 
+// LastControlRequestAnnotation records the last soft-stop request ID the
+// operator action API accepted, stamped with the acceptance instant and
+// written in the same patch as the live SoftStopAnnotation. The controller
+// never writes it and never clears it, so it outlives a withdrawal of the
+// live annotation that lands before the controller observes the request:
+// the action lineage's identity falls back to it against the
+// controller-retained status.lastControlRequestId, ordered by write
+// sequence when both memories carry one and by stamp otherwise, and a
+// delayed duplicate of an older request cannot re-arm across that window.
+const LastControlRequestAnnotation = "courier.misospace.dev/last-control-request"
+
+// LastRetryRequestAnnotation records the last retry request ID the operator
+// action API accepted, stamped with the acceptance instant and written in the
+// same patch as the live RetryAnnotation. The controller never writes it and
+// never clears it, so it outlives a withdrawal of the live annotation that
+// lands before the controller observes the request: the action lineage's
+// identity falls back to it against the controller-retained
+// status.lastRetryRequestId, ordered by write sequence when both
+// memories carry one and by stamp otherwise, and a delayed duplicate of
+// an older request cannot re-arm across that window.
+const LastRetryRequestAnnotation = "courier.misospace.dev/last-retry-request"
+
 // ControlRequestKind is the action one control request names. v1 closes the
 // CRD enum to soft-stop: the only settled action is a cooperative stop.
 // +kubebuilder:validation:Enum=soft-stop
@@ -1794,6 +1816,33 @@ type CoderRunStatus struct {
 	// +optional
 	ControlRequestAck *ControlRequestAck `json:"controlRequestAck,omitempty"`
 
+	// LastControlRequestID records the most recent soft-stop request ID the
+	// controller has observed on the annotation, retained after the request is
+	// withdrawn so the action lineage never reverts to the no-request digest
+	// across a withdrawal. It is recorded on each distinct annotation value,
+	// even when no record is stamped, and is never cleared by the controller.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	LastControlRequestID string `json:"lastControlRequestId,omitempty"`
+
+	// LastControlRequestAt is the RFC3339Nano instant when the controller
+	// observed the request LastControlRequestID names. Sub-second
+	// precision orders that memory against the action API's stamped
+	// last-accepted annotation: whichever stamp is later names the
+	// current request.
+	// +optional
+	LastControlRequestAt string `json:"lastControlRequestAt,omitempty"`
+
+	// LastControlRequestSequence is the resource version of the read that
+	// supplied the observation LastControlRequestID names, the primary
+	// ordering key against the action API's last-accepted sequence when
+	// both memories carry one.
+	// +optional
+	LastControlRequestSequence string `json:"lastControlRequestSequence,omitempty"`
+	// LastControlRequestWithdrawn is true once the controller has advanced the retained occurrence for a withdrawal of LastControlRequestID; cleared when a live annotation value is observed again.
+	// +optional
+	LastControlRequestWithdrawn bool `json:"lastControlRequestWithdrawn,omitempty"`
+
 	// Restarts counts infra relaunches (the crashloop backstop), not work
 	// retries.
 	// +optional
@@ -1911,6 +1960,34 @@ type CoderRunStatus struct {
 	// carrying a Requested record is not reap-eligible until the record settles.
 	// +optional
 	RetryRequest *RetryRequest `json:"retryRequest,omitempty"`
+
+	// LastRetryRequestID records the most recent retry request ID the
+	// controller has observed on the annotation, retained after the request
+	// is withdrawn so the action lineage never reverts to an older durable
+	// record across a withdrawal. It is recorded on each distinct annotation
+	// value, even when no record is stamped, and is never cleared by the
+	// controller.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	LastRetryRequestID string `json:"lastRetryRequestId,omitempty"`
+
+	// LastRetryRequestAt is the RFC3339Nano instant when the controller
+	// observed the request LastRetryRequestID names. Sub-second
+	// precision orders that memory against the action API's stamped
+	// last-accepted annotation: whichever stamp is later names the
+	// current request.
+	// +optional
+	LastRetryRequestAt string `json:"lastRetryRequestAt,omitempty"`
+
+	// LastRetryRequestSequence is the resource version of the read that
+	// supplied the observation LastRetryRequestID names, the primary
+	// ordering key against the action API's last-accepted sequence when
+	// both memories carry one.
+	// +optional
+	LastRetryRequestSequence string `json:"lastRetryRequestSequence,omitempty"`
+	// LastRetryRequestWithdrawn is true once the controller has advanced the retained occurrence for a withdrawal of LastRetryRequestID; cleared when a live annotation value is observed again.
+	// +optional
+	LastRetryRequestWithdrawn bool `json:"lastRetryRequestWithdrawn,omitempty"`
 
 	// Conditions is the standard condition set.
 	// +optional

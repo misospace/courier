@@ -11,7 +11,10 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/misospace/courier/internal/precondition"
 )
 
 // The operator actions client talks to the operator's semantic-action API
@@ -30,6 +33,12 @@ const (
 	actionRetryPathSuffix    = "/retry"
 	actionSoftStopPathSuffix = "/soft-stop"
 
+	// actionCapabilitiesPath is the action API's capability report route. It
+	// mirrors operatorapi.PathCapabilities; the console never links that package
+	// in production, so this constant is the wire contract the two agree on, and
+	// a test pins it.
+	actionCapabilitiesPath = "/v1/capabilities"
+
 	resultRequested        = "requested"
 	resultAlreadyRequested = "already-requested"
 	resultSuperseding      = "superseding"
@@ -47,6 +56,13 @@ const (
 	actionReasonRunes = 280
 
 	defaultActionsTimeout = 10 * time.Second
+
+	// legacyCapabilitiesTTL bounds how long a definitive below-version
+	// capabilities answer may be cached. An API that predates lineage
+	// support can be upgraded under a running console, so a legacy answer
+	// must expire and be re-probed; caching it for the client's lifetime
+	// would keep minting attempt-only confirmations after the upgrade.
+	legacyCapabilitiesTTL = 30 * time.Second
 )
 
 // actionKind is the console's classification of one action round trip. The
@@ -98,10 +114,13 @@ type actionRequestBody struct {
 	RequestID string `json:"requestId"`
 	Reason    string `json:"reason,omitempty"`
 	Actor     string `json:"actor,omitempty"`
-	// Precondition is the attempt-state digest the confirmation bound. The
-	// action API recomputes it from its own authoritative read and refuses a
-	// target that moved on in the interim, closing the race between the
-	// console's read and the API's read.
+	// Precondition is the digest the confirmation bound: the attempt state
+	// the console verified, and — when the read model offers a request
+	// lineage — that lineage too, under the versioned token shape. The action
+	// API recomputes it from its own authoritative read and refuses a target
+	// that moved on in the interim, closing the race between the console's
+	// read and the API's read. The token's own shape names its version, so no
+	// separate field carries it.
 	Precondition string `json:"precondition,omitempty"`
 }
 
@@ -126,11 +145,40 @@ type actionResponse struct {
 	} `json:"control,omitempty"`
 }
 
+// capabilitiesResponse mirrors the action API's capability report on
+// actionCapabilitiesPath. Unknown fields are ignored so the report can grow.
+// PreconditionVersion is kept raw so an absent field can be told from an
+// explicitly null one: absent decodes as zero — the legacy wire an older peer
+// sends — while an explicit null is not a version at all.
+type capabilitiesResponse struct {
+	PreconditionVersion json.RawMessage `json:"preconditionVersion"`
+}
+
 // httpActionsClient posts semantic actions to the operator actions API.
 type httpActionsClient struct {
 	baseURL string
 	token   []byte
 	client  *http.Client
+
+	// capMu guards the lazy capabilities probe. capVersion caches the last
+	// probed generation; capSettled marks whether that answer is definitive.
+	// Only a server answer is definitive: a parseable report, or a 404, 401,
+	// or 403 proving the route or credential state. Any transport error —
+	// connection refused, DNS failure, timeout, cancellation — and any
+	// ambiguous reply (any other status, a lost, malformed, or null body,
+	// or an explicitly null version) is not cached:
+	// the next call retries, so a recovered or newly deployed API earns its
+	// versioned token instead of being permanently pinned to the legacy wire
+	// by one bad probe. A definitive answer at or above the versioned
+	// generation is cached for the client's lifetime; a definitive
+	// below-version answer expires after legacyCapabilitiesTTL, so an API
+	// upgraded under this client is re-probed instead of staying pinned to
+	// the legacy wire.
+	capMu        sync.Mutex
+	capVersion   int
+	capSettled   bool
+	capExpiresAt time.Time
+	now          func() time.Time
 }
 
 func newHTTPActionsClient(base string, token []byte, timeout time.Duration) (*httpActionsClient, error) {
@@ -144,6 +192,7 @@ func newHTTPActionsClient(base string, token []byte, timeout time.Duration) (*ht
 	return &httpActionsClient{
 		baseURL: strings.TrimRight(base, "/"),
 		token:   append([]byte(nil), token...),
+		now:     time.Now,
 		client: &http.Client{
 			Timeout: timeout,
 			// The actions API never redirects: a 3xx is a misconfiguration,
@@ -197,6 +246,100 @@ func (c *httpActionsClient) post(ctx context.Context, suffix, name string, body 
 		return actionOutcome{kind: actionUncertain}
 	}
 	return classifyActionResponse(resp.StatusCode, data)
+}
+
+// preconditionVersion reports the precondition wire generation the action API
+// declares, and whether that answer is known. It probes the capabilities
+// endpoint lazily: a definitive answer — the API responded with a parseable
+// report, or with a 404, 401, or 403 — is cached. A definitive answer at or
+// above the versioned generation is cached for the client's lifetime; a
+// definitive below-version answer expires after legacyCapabilitiesTTL, so an
+// API upgraded under this client earns its versioned token instead of
+// staying pinned to the legacy wire by the first probe. Any other failure
+// is unknown, not legacy: a transport error (connection refused, DNS
+// failure, timeout, cancellation) proves only that this probe did not reach
+// an answer, and an ambiguous reply (any other status, a lost, malformed,
+// or null body, or an explicitly null version) leaves the version unproven.
+// Unknown answers are not cached, so the next
+// call retries and a recovered API earns its versioned token. The caller
+// must not treat unknown as legacy evidence: minting a legacy token while
+// the version is unproven would issue an unprotected confirmation that
+// stays submittable after the API recovers.
+func (c *httpActionsClient) preconditionVersion(ctx context.Context) (int, bool) {
+	c.capMu.Lock()
+	defer c.capMu.Unlock()
+	now := c.now()
+	if c.capSettled && (c.capExpiresAt.IsZero() || now.Before(c.capExpiresAt)) {
+		return c.capVersion, true
+	}
+	version, settled := c.probeCapabilities(ctx)
+	if settled {
+		c.capVersion = version
+		c.capSettled = true
+		if version >= precondition.PreconditionVersion {
+			c.capExpiresAt = time.Time{}
+		} else {
+			c.capExpiresAt = now.Add(legacyCapabilitiesTTL)
+		}
+	} else {
+		c.capSettled = false
+		c.capExpiresAt = time.Time{}
+	}
+	return version, settled
+}
+
+// probeCapabilities GETs the action API's capability report with the same
+// bearer token the action routes use and decodes its precondition version. It
+// returns the version and whether the answer is definitive. Only a server
+// answer is definitive: a 200 with a parseable report naming a version (or
+// omitting the field), a 404 (no capabilities route), or a 401/403
+// (credential refused). A transport error, any other status, or a lost,
+// malformed, or null report — including an explicitly null version — is
+// unknown: the caller should retry rather than cache it as evidence of a
+// legacy server.
+func (c *httpActionsClient) probeCapabilities(ctx context.Context) (int, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+actionCapabilitiesPath, nil)
+	if err != nil {
+		return 0, false
+	}
+	req.Header.Set("Authorization", "Bearer "+string(c.token))
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return 0, false
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxActionResponse))
+		if readErr != nil {
+			return 0, false
+		}
+		var report *capabilitiesResponse
+		if err := json.Unmarshal(data, &report); err != nil || report == nil {
+			// A null or non-object body is not a report: it is an unknown
+			// answer, never evidence of a legacy server.
+			return 0, false
+		}
+		if len(report.PreconditionVersion) == 0 {
+			// An absent field is the legacy wire an older peer sends.
+			return 0, true
+		}
+		if string(report.PreconditionVersion) == "null" {
+			// An explicitly null version states no generation: unknown.
+			return 0, false
+		}
+		var version int
+		if err := json.Unmarshal(report.PreconditionVersion, &version); err != nil {
+			return 0, false
+		}
+		return version, true
+	case http.StatusNotFound, http.StatusUnauthorized, http.StatusForbidden:
+		return 0, true
+	default:
+		// Any other status — a redirect, another 2xx, or another 4xx —
+		// does not establish the server's capability.
+		return 0, false
+	}
 }
 
 // classifyActionResponse maps an action API reply to an outcome. A 2xx or 409

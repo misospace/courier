@@ -34,11 +34,14 @@ import (
 
 // The routes the operator action API serves. /healthz is unauthenticated
 // liveness for credential-less probes and serves no data; the two action routes
-// hang off the same named-run path and are POST-only.
+// hang off the same named-run path and are POST-only; /v1/capabilities is the
+// authenticated capability report a frontend probes before it sends a
+// versioned precondition.
 const (
-	PathHealthz  = "/healthz"
-	PathRetry    = "/v1/runs/{name}/retry"
-	PathSoftStop = "/v1/runs/{name}/soft-stop"
+	PathHealthz      = "/healthz"
+	PathRetry        = "/v1/runs/{name}/retry"
+	PathSoftStop     = "/v1/runs/{name}/soft-stop"
+	PathCapabilities = "/v1/capabilities"
 )
 
 const (
@@ -228,11 +231,14 @@ func (s *Server) Start(ctx context.Context) error {
 // learns nothing about which routes exist; an authenticated request beyond the
 // per-listener rate budget is then shed with a 429. /healthz sits outside the
 // token and the rate budget: it is liveness for credential-less probes and
-// serves no data.
+// serves no data. /v1/capabilities sits inside the token and the rate budget —
+// it is the capability report a credentialed frontend probes — but reads no run
+// and takes no action slot.
 func (s *Server) Handler() http.Handler {
 	actions := http.NewServeMux()
 	actions.HandleFunc("POST "+PathRetry, s.handleRetry)
 	actions.HandleFunc("POST "+PathSoftStop, s.handleSoftStop)
+	actions.HandleFunc("GET "+PathCapabilities, s.handleCapabilities)
 
 	authed := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token, ok := bearerToken(r)

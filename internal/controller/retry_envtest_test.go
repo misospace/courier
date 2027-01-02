@@ -227,35 +227,42 @@ func TestEnvtestRetryAttemptIDBoundEnforcedByCRD(t *testing.T) {
 	}
 }
 
-// retrySelectiveStatusWriter fails selected status writes (1-indexed), simulating
-// a lost response so the crash-recovery replay path is exercised against the real
-// API server and the fenced adapter.
+// retrySelectiveStatusWriter fails the first status write whose patch settles
+// the retry record (state Requeued), simulating a lost settle response so the
+// crash-recovery replay path is exercised against the real API server and the
+// fenced adapter. The failure is keyed on the patch content, not the call
+// index, so writes that precede the settle write — the retained last-observed
+// request ID and the Requested record — always land, wherever they fall.
 type retrySelectiveStatusWriter struct {
 	inner  status.PatchWriter
-	failOn map[int]bool
-	calls  int
+	failed bool
+}
+
+func (w *retrySelectiveStatusWriter) maybeFail(patch []byte) error {
+	if !w.failed && bytes.Contains(patch, []byte(`"state":"Requeued"`)) {
+		w.failed = true
+		return errors.New("simulated lost status write")
+	}
+	return nil
 }
 
 func (w *retrySelectiveStatusWriter) PatchStatus(ctx context.Context, name types.NamespacedName, patch []byte) error {
-	w.calls++
-	if w.failOn[w.calls] {
-		return errors.New("simulated lost status write")
+	if err := w.maybeFail(patch); err != nil {
+		return err
 	}
 	return w.inner.PatchStatus(ctx, name, patch)
 }
 
 func (w *retrySelectiveStatusWriter) PatchStatusFenced(ctx context.Context, name types.NamespacedName, patch []byte, uid string) error {
-	w.calls++
-	if w.failOn[w.calls] {
-		return errors.New("simulated lost status write")
+	if err := w.maybeFail(patch); err != nil {
+		return err
 	}
 	return w.inner.PatchStatusFenced(ctx, name, patch, uid)
 }
 
 func (w *retrySelectiveStatusWriter) PatchStatusObserved(ctx context.Context, name types.NamespacedName, patch []byte, uid, resourceVersion string) error {
-	w.calls++
-	if w.failOn[w.calls] {
-		return errors.New("simulated lost status write")
+	if err := w.maybeFail(patch); err != nil {
+		return err
 	}
 	return w.inner.PatchStatusObserved(ctx, name, patch, uid, resourceVersion)
 }
@@ -275,8 +282,7 @@ func TestEnvtestRetryPartialFailureReplaysAndSettles(t *testing.T) {
 	src := &requeueSource{admissionSource: &admissionSource{}, result: source.AttemptRequeueResult{AttemptID: "gen-4"}}
 	reconciler := newEnvtestRetryReconciler(src, nil, nil)
 	reconciler.StatusWriter = &retrySelectiveStatusWriter{
-		inner:  status.KubePatchWriter{Client: envtestClient},
-		failOn: map[int]bool{2: true}, // fail the settle write; let the Requested write land
+		inner: status.KubePatchWriter{Client: envtestClient},
 	}
 
 	// First reconcile: Requested persisted before the source call, the source

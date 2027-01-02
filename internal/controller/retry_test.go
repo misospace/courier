@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,12 +17,14 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/forge"
 	courierlog "github.com/misospace/courier/internal/log"
+	"github.com/misospace/courier/internal/precondition"
 	"github.com/misospace/courier/internal/source"
 )
 
@@ -36,11 +39,15 @@ type requeueSource struct {
 	result   source.AttemptRequeueResult
 	err      error                     // transient failure when set
 	refusal  *source.RetryRefusalError // classified Moot/Refused when set
+	onCall   func()                    // invoked mid-call, before the result returns
 }
 
 func (s *requeueSource) RequeueAttempt(_ context.Context, _ source.WorkItem, req source.AttemptRequeueRequest) (source.AttemptRequeueResult, error) {
 	s.calls++
 	s.requests = append(s.requests, req)
+	if s.onCall != nil {
+		s.onCall()
+	}
 	if s.refusal != nil {
 		return source.AttemptRequeueResult{}, s.refusal
 	}
@@ -190,6 +197,407 @@ func TestRetryResolveIssueRequeues(t *testing.T) {
 	}
 	if eventDetailString(events[1], "request_id") != "req-1" || eventDetailString(events[1], "attempt_id") != "gen-2" {
 		t.Fatalf("requeued event detail = %+v, want request_id=req-1 attempt_id=gen-2", events[1]["detail"])
+	}
+}
+
+// TestSyncRetryPersistsLineageWithoutRecording pins that the retained
+// last-seen request ID advances on annotation observation, not only when a
+// record is stamped: B supersedes the settled A record, but this reconcile
+// defers (the lifecycle report has not settled), so no record for B is
+// written. The lineage must still move to B, or a withdrawal of B would
+// revert the action lineage to the older A record.
+func TestSyncRetryPersistsLineageWithoutRecording(t *testing.T) {
+	run := admissionRun("rr", "local", courierv1alpha1.PhaseFailed)
+	run.Annotations = map[string]string{courierv1alpha1.RetryAnnotation: "req-b"}
+	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{ID: "req-a", State: courierv1alpha1.RetryRequestStateRefused}
+	run.Status.LastRetryRequestID = "req-a"
+	c := phaseClient(t, run)
+	r := retryReconciler(c, &requeueSource{admissionSource: &admissionSource{}}, reapClock, nil, nil)
+
+	_, _, err := r.syncRetry(context.Background(), run)
+	if err != nil {
+		t.Fatalf("syncRetry: %v", err)
+	}
+	stored := getRetryRun(t, c, "rr")
+	if stored.Status.LastRetryRequestID != "req-b" {
+		t.Fatalf("lastRetryRequestId = %q, want req-b persisted on annotation observation", stored.Status.LastRetryRequestID)
+	}
+	if stored.Status.RetryRequest == nil || stored.Status.RetryRequest.ID != "req-a" {
+		t.Fatalf("retryRequest = %+v, want the settled req-a record untouched (deferred)", stored.Status.RetryRequest)
+	}
+}
+
+// TestSyncRetryReobservingSameIDRefreshesStampOverAcceptedMemory pins that
+// re-observing the retained ID refreshes its stamp when the live value
+// supersedes an API-accepted different ID: A was retained, the API accepted
+// B (stamped newer), then kubectl restored A. Without the refresh, the
+// retained A stamp stays older than B's acceptance, so a withdrawal of A
+// would let B's acceptance win and a delayed B confirmation match again.
+func TestSyncRetryReobservingSameIDRefreshesStampOverAcceptedMemory(t *testing.T) {
+	run := admissionRun("rr", "local", courierv1alpha1.PhaseFailed)
+	run.Annotations = map[string]string{
+		courierv1alpha1.RetryAnnotation:            "req-a",
+		courierv1alpha1.LastRetryRequestAnnotation: precondition.EncodeAcceptedRequest("req-b", reapClock.Add(-time.Minute)),
+	}
+	run.Status.LastRetryRequestID = "req-a"
+	run.Status.LastRetryRequestAt = precondition.EncodeStamp(reapClock.Add(-2 * time.Hour))
+	c := phaseClient(t, run)
+	r := retryReconciler(c, &requeueSource{admissionSource: &admissionSource{}}, reapClock, nil, nil)
+
+	_, _, err := r.syncRetry(context.Background(), run)
+	if err != nil {
+		t.Fatalf("syncRetry: %v", err)
+	}
+	stored := getRetryRun(t, c, "rr")
+	if stored.Status.LastRetryRequestID != "req-a" {
+		t.Fatalf("lastRetryRequestId = %q, want req-a", stored.Status.LastRetryRequestID)
+	}
+	if stored.Status.LastRetryRequestAt != precondition.EncodeStamp(reapClock) {
+		t.Fatalf("lastRetryRequestAt = %q, want %q (refreshed past the req-b acceptance)", stored.Status.LastRetryRequestAt, precondition.EncodeStamp(reapClock))
+	}
+}
+
+// TestSyncRetryReobservingSameIDRefreshesSequenceOverAcceptedMemory pins
+// sequence-first ordering: the accepted memory has a higher sequence but an
+// earlier stamp, so stamp logic alone would keep the retained stamp. The
+// refresh must still land, carrying the supplying read's resource version.
+func TestSyncRetryReobservingSameIDRefreshesSequenceOverAcceptedMemory(t *testing.T) {
+	run := admissionRun("rr", "local", courierv1alpha1.PhaseFailed)
+	run.Annotations = map[string]string{
+		courierv1alpha1.RetryAnnotation:            "req-a",
+		courierv1alpha1.LastRetryRequestAnnotation: precondition.EncodeAcceptedRequestWithSequence("req-b", reapClock.Add(-2*time.Hour), "50"),
+	}
+	run.Status.LastRetryRequestID = "req-a"
+	run.Status.LastRetryRequestAt = precondition.EncodeStamp(reapClock.Add(-time.Hour))
+	run.Status.LastRetryRequestSequence = "10"
+	c := phaseClient(t, run)
+	wantSeq := getRetryRun(t, c, "rr").ResourceVersion
+	run.ResourceVersion = wantSeq
+	r := retryReconciler(c, &requeueSource{admissionSource: &admissionSource{}}, reapClock, nil, nil)
+
+	_, _, err := r.syncRetry(context.Background(), run)
+	if err != nil {
+		t.Fatalf("syncRetry: %v", err)
+	}
+	stored := getRetryRun(t, c, "rr")
+	if stored.Status.LastRetryRequestID != "req-a" {
+		t.Fatalf("lastRetryRequestId = %q, want req-a", stored.Status.LastRetryRequestID)
+	}
+	if stored.Status.LastRetryRequestAt != precondition.EncodeStamp(reapClock) {
+		t.Fatalf("lastRetryRequestAt = %q, want %q (refreshed by sequence)", stored.Status.LastRetryRequestAt, precondition.EncodeStamp(reapClock))
+	}
+	if stored.Status.LastRetryRequestSequence != wantSeq {
+		t.Fatalf("lastRetryRequestSequence = %q, want %q (supplying read)", stored.Status.LastRetryRequestSequence, wantSeq)
+	}
+}
+
+// TestSyncRetryWithdrawalAdvancesRetainedSequence pins the occurrence
+// advance across an observed withdrawal: the retained memory still names
+// the withdrawn ID, so without an advance a re-add of the same ID would
+// keep the pre-withdrawal generation. The withdrawn flag makes a second
+// withdrawn reconcile a no-op.
+func TestSyncRetryWithdrawalAdvancesRetainedSequence(t *testing.T) {
+	run := admissionRun("rr", "local", courierv1alpha1.PhaseFailed)
+	run.Annotations = map[string]string{
+		courierv1alpha1.LastRetryRequestAnnotation: precondition.EncodeAcceptedRequestWithSequence("req-a", reapClock.Add(-time.Hour), "5"),
+	}
+	run.Status.LastRetryRequestID = "req-a"
+	run.Status.LastRetryRequestAt = precondition.EncodeStamp(reapClock.Add(-2 * time.Hour))
+	run.Status.LastRetryRequestSequence = "10"
+	c := phaseClient(t, run)
+	wantSeq, err := strconv.ParseUint(getRetryRun(t, c, "rr").ResourceVersion, 10, 64)
+	if err != nil {
+		t.Fatalf("parse resource version: %v", err)
+	}
+	run.ResourceVersion = strconv.FormatUint(wantSeq, 10)
+	r := retryReconciler(c, &requeueSource{admissionSource: &admissionSource{}}, reapClock, nil, nil)
+
+	_, _, err = r.syncRetry(context.Background(), run)
+	if err != nil {
+		t.Fatalf("syncRetry withdraw: %v", err)
+	}
+	stored := getRetryRun(t, c, "rr")
+	if stored.Status.LastRetryRequestID != "req-a" {
+		t.Fatalf("lastRetryRequestId = %q, want req-a retained across the withdrawal", stored.Status.LastRetryRequestID)
+	}
+	if want := strconv.FormatUint(wantSeq, 10); stored.Status.LastRetryRequestSequence != want {
+		t.Fatalf("lastRetryRequestSequence = %q, want %q (the withdrawal read's resource version)", stored.Status.LastRetryRequestSequence, want)
+	}
+	if !stored.Status.LastRetryRequestWithdrawn {
+		t.Fatalf("lastRetryRequestWithdrawn = false, want true after the withdrawal")
+	}
+	if stored.Status.LastRetryRequestAt != precondition.EncodeStamp(reapClock) {
+		t.Fatalf("lastRetryRequestAt = %q, want %q (refreshed at the withdrawal)", stored.Status.LastRetryRequestAt, precondition.EncodeStamp(reapClock))
+	}
+
+	// A second withdrawn reconcile must not advance again, even though the
+	// supplying read's resource version has moved past the stored sequence.
+	stored.ResourceVersion = strconv.FormatUint(wantSeq+100, 10)
+	_, _, err = r.syncRetry(context.Background(), stored)
+	if err != nil {
+		t.Fatalf("syncRetry second withdraw: %v", err)
+	}
+	again := getRetryRun(t, c, "rr")
+	if again.Status.LastRetryRequestSequence != strconv.FormatUint(wantSeq, 10) {
+		t.Fatalf("lastRetryRequestSequence after second withdraw = %q, want %q (no re-advance)", again.Status.LastRetryRequestSequence, strconv.FormatUint(wantSeq, 10))
+	}
+	if !again.Status.LastRetryRequestWithdrawn {
+		t.Fatalf("lastRetryRequestWithdrawn after second withdraw = false, want true")
+	}
+
+	// Re-observing the withdrawn ID clears the flag without changing the
+	// withdrawal-advance sequence.
+	readded := getRetryRun(t, c, "rr")
+	readded.Annotations = map[string]string{
+		courierv1alpha1.RetryAnnotation:            "req-a",
+		courierv1alpha1.LastRetryRequestAnnotation: precondition.EncodeAcceptedRequestWithSequence("req-a", reapClock.Add(-time.Hour), "5"),
+	}
+	readded.Status.RetryRequest = &courierv1alpha1.RetryRequest{ID: "req-a", State: courierv1alpha1.RetryRequestStateRefused}
+	_, _, err = r.syncRetry(context.Background(), readded)
+	if err != nil {
+		t.Fatalf("syncRetry re-add: %v", err)
+	}
+	again = getRetryRun(t, c, "rr")
+	if again.Status.LastRetryRequestSequence != strconv.FormatUint(wantSeq, 10) {
+		t.Fatalf("lastRetryRequestSequence after re-add = %q, want %q (the withdrawal advance)", again.Status.LastRetryRequestSequence, strconv.FormatUint(wantSeq, 10))
+	}
+	if again.Status.LastRetryRequestWithdrawn {
+		t.Fatalf("lastRetryRequestWithdrawn after re-add = true, want false")
+	}
+}
+
+// TestSyncRetryReobservingSameIDKeepsStampWithoutWinningAcceptedMemory
+// pins that re-observing the retained ID does not refresh the stamp when
+// no accepted memory would win over it — neither an absent last-accepted
+// annotation (the kubectl-only path) nor a plain unstamped accepted value,
+// which a stamped retained observation already outranks. Refreshing there
+// would re-patch the status on every reconcile.
+func TestSyncRetryReobservingSameIDKeepsStampWithoutWinningAcceptedMemory(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		lastAccepted string
+	}{
+		{name: "no accepted memory"},
+		{name: "plain unstamped accepted value", lastAccepted: "req-b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := admissionRun("rr", "local", courierv1alpha1.PhaseFailed)
+			run.Annotations = map[string]string{courierv1alpha1.RetryAnnotation: "req-a"}
+			if tc.lastAccepted != "" {
+				run.Annotations[courierv1alpha1.LastRetryRequestAnnotation] = tc.lastAccepted
+			}
+			run.Status.LastRetryRequestID = "req-a"
+			run.Status.LastRetryRequestAt = precondition.EncodeStamp(reapClock.Add(-time.Hour))
+			c := phaseClient(t, run)
+			r := retryReconciler(c, &requeueSource{admissionSource: &admissionSource{}}, reapClock, nil, nil)
+
+			_, _, err := r.syncRetry(context.Background(), run)
+			if err != nil {
+				t.Fatalf("syncRetry: %v", err)
+			}
+			if got := getRetryRun(t, c, "rr").Status.LastRetryRequestAt; got != precondition.EncodeStamp(reapClock.Add(-time.Hour)) {
+				t.Fatalf("lastRetryRequestAt = %q, want the original stamp unchanged", got)
+			}
+		})
+	}
+}
+
+// TestSyncRetrySettlingOutstandingRecordKeepsNewerLineage pins that settling
+// an outstanding Requested record does not regress the retained ID to the
+// settling record's ID when a newer annotation was observed first.
+func TestSyncRetrySettlingOutstandingRecordKeepsNewerLineage(t *testing.T) {
+	src := &requeueSource{admissionSource: &admissionSource{}, result: source.AttemptRequeueResult{AttemptID: "gen-2"}}
+	run := retryRun("rr", courierv1alpha1.PhaseFailed, "req-b")
+	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{ID: "req-a", RequestedAt: metav1.NewTime(reapClock), State: courierv1alpha1.RetryRequestStateRequested}
+	run.Status.LastRetryRequestID = "req-a"
+	c := phaseClient(t, run)
+
+	if _, err := retryReconciler(c, src, reapClock, nil, nil).Reconcile(context.Background(), admissionRequest("rr")); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	stored := getRetryRun(t, c, "rr")
+	if stored.Status.RetryRequest == nil || stored.Status.RetryRequest.ID != "req-a" || stored.Status.RetryRequest.State != courierv1alpha1.RetryRequestStateRequeued {
+		t.Fatalf("retryRequest = %+v, want req-a settled Requeued", stored.Status.RetryRequest)
+	}
+	if stored.Status.LastRetryRequestID != "req-b" {
+		t.Fatalf("lastRetryRequestId = %q, want req-b retained, not regressed to req-a", stored.Status.LastRetryRequestID)
+	}
+}
+
+// observedRejectingWriter rejects only the resource-version-fenced patch, so
+// a test can pin that a rejected fence commits nothing while ordinary and
+// UID-fenced writes still apply.
+type observedRejectingWriter struct{ fakeStatusWriter }
+
+func (observedRejectingWriter) PatchStatusObserved(context.Context, types.NamespacedName, []byte, string, string) error {
+	return errors.New("observed patch rejected: resource version moved on")
+}
+
+// TestSyncRetryObservationFencedAgainstMovedResourceVersion pins that the
+// lineage observation write is fenced to the resource version that supplied
+// the annotation: when a concurrent writer (the actions API accepting a
+// different request) moves the version between the reconcile's read and the
+// patch, the write is rejected and the stale observation is not persisted —
+// the error requeues for a fresh read instead of committing a stamp newer
+// than the concurrent acceptance.
+func TestSyncRetryObservationFencedAgainstMovedResourceVersion(t *testing.T) {
+	run := admissionRun("rr", "local", courierv1alpha1.PhaseFailed)
+	run.Annotations = map[string]string{courierv1alpha1.RetryAnnotation: "req-b"}
+	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{ID: "req-a", State: courierv1alpha1.RetryRequestStateRefused}
+	run.Status.LastRetryRequestID = "req-a"
+	c := phaseClient(t, run)
+	r := retryReconciler(c, &requeueSource{admissionSource: &admissionSource{}}, reapClock, nil, nil)
+
+	var live courierv1alpha1.CoderRun
+	if err := c.Get(context.Background(), admissionKey("rr"), &live); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	before := live.DeepCopy()
+	live.Annotations[courierv1alpha1.LastRetryRequestAnnotation] = precondition.EncodeAcceptedRequest("req-c", reapClock)
+	if err := c.Patch(context.Background(), &live, client.MergeFrom(before)); err != nil {
+		t.Fatalf("concurrent acceptance patch: %v", err)
+	}
+
+	if _, _, err := r.syncRetry(context.Background(), run); err == nil {
+		t.Fatal("syncRetry: want the fenced observation rejected after the resource version moved")
+	}
+	stored := getRetryRun(t, c, "rr")
+	if stored.Status.LastRetryRequestID != "req-a" {
+		t.Fatalf("lastRetryRequestId = %q, want req-a: the stale observation must not be persisted", stored.Status.LastRetryRequestID)
+	}
+}
+
+// TestSettleRetryOutcomeFencedWriteRejectedKeepsRecordRequested pins that the
+// settle write is fenced: when the observed patch is rejected, the error
+// surfaces and the durable Requested record stands unchanged — the source call
+// replays under its idempotency key on the next reconcile rather than a stale
+// settlement committing beside a concurrent write.
+func TestSettleRetryOutcomeFencedWriteRejectedKeepsRecordRequested(t *testing.T) {
+	run := retryRun("rr", courierv1alpha1.PhaseFailed, "req-a")
+	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{
+		ID: "req-a", RequestedAt: metav1.NewTime(reapClock), State: courierv1alpha1.RetryRequestStateRequested,
+	}
+	c := phaseClient(t, run)
+	r := retryReconciler(c, &requeueSource{admissionSource: &admissionSource{}}, reapClock, nil, nil)
+	r.StatusWriter = observedRejectingWriter{fakeStatusWriter{client: c}}
+
+	record := run.Status.RetryRequest
+	if _, _, err := r.settleRetryOutcome(context.Background(), run, record, courierv1alpha1.RetryRequestStateRequeued, "", "gen-2", ""); err == nil {
+		t.Fatal("settleRetryOutcome: want the fenced settle write rejected")
+	}
+	stored := getRetryRun(t, c, "rr")
+	if stored.Status.RetryRequest == nil || stored.Status.RetryRequest.State != courierv1alpha1.RetryRequestStateRequested {
+		t.Fatalf("retryRequest = %+v, want the Requested record unchanged", stored.Status.RetryRequest)
+	}
+}
+
+// TestSettleRetryOutcomeReReadRefreshesTheFenceBase pins the positive side of
+// the re-read: when the resource version has moved past the caller's read —
+// an earlier patch of this reconcile or a concurrent one — the re-read
+// refreshes the fence base and the settle commits against the current
+// version instead of being rejected.
+func TestSettleRetryOutcomeReReadRefreshesTheFenceBase(t *testing.T) {
+	run := retryRun("rr", courierv1alpha1.PhaseFailed, "req-a")
+	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{
+		ID: "req-a", RequestedAt: metav1.NewTime(reapClock), State: courierv1alpha1.RetryRequestStateRequested,
+	}
+	c := phaseClient(t, run)
+	r := retryReconciler(c, &requeueSource{admissionSource: &admissionSource{}}, reapClock, nil, nil)
+
+	var live courierv1alpha1.CoderRun
+	if err := c.Get(context.Background(), admissionKey("rr"), &live); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	before := live.DeepCopy()
+	live.Annotations[courierv1alpha1.LastRetryRequestAnnotation] = precondition.EncodeAcceptedRequest("req-c", reapClock)
+	if err := c.Patch(context.Background(), &live, client.MergeFrom(before)); err != nil {
+		t.Fatalf("concurrent patch: %v", err)
+	}
+
+	record := run.Status.RetryRequest
+	if _, _, err := r.settleRetryOutcome(context.Background(), run, record, courierv1alpha1.RetryRequestStateRequeued, "", "gen-2", ""); err != nil {
+		t.Fatalf("settleRetryOutcome: the re-read must refresh the fence base: %v", err)
+	}
+	stored := getRetryRun(t, c, "rr")
+	if stored.Status.RetryRequest == nil || stored.Status.RetryRequest.State != courierv1alpha1.RetryRequestStateRequeued {
+		t.Fatalf("retryRequest = %+v, want settled Requeued", stored.Status.RetryRequest)
+	}
+}
+
+// TestSettleRetryOutcomeDropsStaleIncarnation pins that the settle re-read
+// proves the incarnation is unchanged: when the run is deleted and recreated
+// under the same name while the source call was in flight, the old outcome is
+// dropped instead of being written onto the replacement, whose UID and
+// resource version the fence would otherwise satisfy.
+func TestSettleRetryOutcomeDropsStaleIncarnation(t *testing.T) {
+	run := retryRun("rr", courierv1alpha1.PhaseFailed, "req-a")
+	run.UID = "old-incarnation-uid"
+	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{
+		ID: "req-a", RequestedAt: metav1.NewTime(reapClock), State: courierv1alpha1.RetryRequestStateRequested,
+	}
+	c := phaseClient(t, run)
+	r := retryReconciler(c, &requeueSource{admissionSource: &admissionSource{}}, reapClock, nil, nil)
+
+	if err := c.Delete(context.Background(), run); err != nil {
+		t.Fatalf("delete run: %v", err)
+	}
+	replacement := run.DeepCopy()
+	replacement.UID = "replacement-uid"
+	replacement.ResourceVersion = ""
+	replacement.Status.RetryRequest = nil
+	if err := c.Create(context.Background(), replacement); err != nil {
+		t.Fatalf("create replacement: %v", err)
+	}
+
+	record := run.Status.RetryRequest
+	if _, _, err := r.settleRetryOutcome(context.Background(), run, record, courierv1alpha1.RetryRequestStateRequeued, "", "gen-2", ""); err != nil {
+		t.Fatalf("settleRetryOutcome: %v", err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := c.Get(context.Background(), admissionKey("rr"), &stored); err != nil {
+		t.Fatalf("get replacement: %v", err)
+	}
+	if stored.UID != "replacement-uid" {
+		t.Fatalf("uid = %q, want the replacement incarnation", stored.UID)
+	}
+	if stored.Status.RetryRequest != nil {
+		t.Fatalf("retryRequest = %+v, want the replacement untouched", stored.Status.RetryRequest)
+	}
+}
+
+// TestRetryMaterializeDropsStaleIncarnation pins that materializing a
+// successor proves the incarnation is unchanged first: when the run is
+// deleted and recreated under the same name while the source call is in
+// flight, no successor is minted from the predecessor's spec and UID and
+// the replacement is left untouched.
+func TestRetryMaterializeDropsStaleIncarnation(t *testing.T) {
+	src := &requeueSource{admissionSource: &admissionSource{}, result: source.AttemptRequeueResult{AttemptID: "rr/retry/req-1", ControllerMaterializesSuccessor: true}}
+	run := retryRun("rr", courierv1alpha1.PhaseFailed, "req-1")
+	run.UID = "old-incarnation-uid"
+	c := phaseClient(t, run)
+	src.onCall = func() {
+		if err := c.Delete(context.Background(), run); err != nil {
+			t.Errorf("delete run mid-call: %v", err)
+			return
+		}
+		replacement := run.DeepCopy()
+		replacement.UID = "replacement-uid"
+		replacement.ResourceVersion = ""
+		replacement.Status = courierv1alpha1.CoderRunStatus{}
+		if err := c.Create(context.Background(), replacement); err != nil {
+			t.Errorf("create replacement mid-call: %v", err)
+		}
+	}
+
+	if _, err := retryReconciler(c, src, reapClock, nil, nil).Reconcile(context.Background(), admissionRequest("rr")); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	runs := listRetryRuns(t, c)
+	if len(runs) != 1 {
+		t.Fatalf("runs = %d, want only the replacement: %+v", len(runs), runNames(runs))
+	}
+	if runs[0].UID != "replacement-uid" || runs[0].Status.RetryRequest != nil {
+		t.Fatalf("replacement = uid %q retryRequest %+v, want untouched replacement", runs[0].UID, runs[0].Status.RetryRequest)
 	}
 }
 

@@ -182,14 +182,24 @@ func (s *Server) handleRetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A withdrawn live annotation does not cancel fallback memory naming
+	// this ID for a versioned replay: it answers already-requested without
+	// re-arming the annotation the withdrawal removed. Legacy wires carry
+	// no lineage, so they fall through and re-arm as before.
+	if run.Annotations[courierv1alpha1.RetryAnnotation] == "" && precondition.IsLineageToken(req.Precondition) && memoryRequestIdentity(run, actionRetry) == req.RequestID {
+		s.respond(w, r, actionRetry, namespace, name, req, run, resultAlreadyRequested, "")
+		return
+	}
+
 	// A confirmation binds the target its operator reviewed. When the caller
 	// carries the precondition it confirmed against, the run's attempt state
-	// must still match it at this authoritative read: a target that moved on
-	// in the interim — a relaunch that keeps or restores the phase included —
-	// is refused before any write, not recorded against a replacement the
+	// and — for a versioned lineage token — the request it confirmed must
+	// still match at this authoritative read: a target that moved on in the
+	// interim — a relaunch that keeps or restores the phase included — is
+	// refused before any write, not recorded against a replacement the
 	// operator never confirmed. An absent precondition is the legacy wire and
 	// is not gated.
-	if req.Precondition != "" && req.Precondition != attemptPrecondition(run) {
+	if !preconditionMatches(run, actionRetry, req.Precondition) {
 		s.respond(w, r, actionRetry, namespace, name, req, run, resultRefused, reasonStaleTarget)
 		return
 	}
@@ -203,7 +213,7 @@ func (s *Server) handleRetry(w http.ResponseWriter, r *http.Request) {
 	if rec := run.Status.RetryRequest; rec != nil && rec.ID != req.RequestID {
 		result = resultSuperseding
 	}
-	if err := s.writeAnnotation(ctx, run, courierv1alpha1.RetryAnnotation, req.RequestID); err != nil {
+	if err := s.writeActionRequest(ctx, run, actionRetry, req.RequestID); err != nil {
 		s.writeWriteError(w, r, actionRetry, namespace, name, req, err)
 		return
 	}
@@ -257,13 +267,25 @@ func (s *Server) handleSoftStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A withdrawn live annotation does not cancel fallback memory naming
+	// this ID for a versioned replay: it answers already-requested without
+	// re-arming the annotation the withdrawal removed. Legacy wires carry
+	// no lineage, so they fall through and re-arm as before.
+	if run.Annotations[courierv1alpha1.SoftStopAnnotation] == "" && precondition.IsLineageToken(req.Precondition) && memoryRequestIdentity(run, actionSoftStop) == req.RequestID {
+		s.respond(w, r, actionSoftStop, namespace, name, req, run, resultAlreadyRequested, "")
+		return
+	}
+
 	// The relaunch this guards: a coordinator that relaunched after the
 	// confirmation is Running again, so the phase gate above still passes and
 	// the write would otherwise stamp the replacement's stop. The precondition
 	// the caller confirmed against binds the attempt state it reviewed; a run
 	// whose attempt state moved on in the interim is refused before any write.
-	// An absent precondition is the legacy wire and is not gated.
-	if req.Precondition != "" && req.Precondition != attemptPrecondition(run) {
+	// A versioned lineage token also binds the request it confirmed, so a
+	// delayed duplicate of a superseded request cannot re-arm the annotation
+	// with the older id. An absent precondition is the legacy wire and is not
+	// gated.
+	if !preconditionMatches(run, actionSoftStop, req.Precondition) {
 		s.respond(w, r, actionSoftStop, namespace, name, req, run, resultRefused, reasonStaleTarget)
 		return
 	}
@@ -280,7 +302,7 @@ func (s *Server) handleSoftStop(w http.ResponseWriter, r *http.Request) {
 	} else if rec := run.Status.ControlRequest; rec != nil && rec.ID != req.RequestID {
 		result = resultSuperseding
 	}
-	if err := s.writeAnnotation(ctx, run, courierv1alpha1.SoftStopAnnotation, req.RequestID); err != nil {
+	if err := s.writeActionRequest(ctx, run, actionSoftStop, req.RequestID); err != nil {
 		s.writeWriteError(w, r, actionSoftStop, namespace, name, req, err)
 		return
 	}
@@ -394,17 +416,28 @@ func (s *Server) readRun(ctx context.Context, namespace, name string) (*courierv
 	return &run, 0, ""
 }
 
-// writeAnnotation sets exactly one annotation under optimistic concurrency: the
-// merge patch touches only that annotation and asserts the resource version this
-// read observed, so a concurrent change to the object — status, spec, or another
+// writeActionRequest records an accepted action under optimistic concurrency:
+// the merge patch touches only the live action annotation and the matching
+// last-accepted annotation, and asserts the resource version this read
+// observed, so a concurrent change to the object — status, spec, or another
 // annotation — makes the write conflict instead of clobbering it. The caller
-// maps the resulting conflict to a 409.
-func (s *Server) writeAnnotation(ctx context.Context, run *courierv1alpha1.CoderRun, key, value string) error {
+// maps the resulting conflict to a 409. The last-accepted annotation is
+// written at acceptance time, independently of controller observation, so the
+// lineage identity survives a withdrawal of the live annotation that lands
+// before any reconcile sees the request. The API still writes no status: the
+// controller stays the sole writer of status records.
+func (s *Server) writeActionRequest(ctx context.Context, run *courierv1alpha1.CoderRun, action, requestID string) error {
+	liveKey, lastKey := courierv1alpha1.RetryAnnotation, courierv1alpha1.LastRetryRequestAnnotation
+	if action == actionSoftStop {
+		liveKey, lastKey = courierv1alpha1.SoftStopAnnotation, courierv1alpha1.LastControlRequestAnnotation
+	}
+	sequence := run.ResourceVersion
 	base := run.DeepCopy()
 	if run.Annotations == nil {
 		run.Annotations = map[string]string{}
 	}
-	run.Annotations[key] = value
+	run.Annotations[liveKey] = requestID
+	run.Annotations[lastKey] = precondition.EncodeAcceptedRequestWithSequence(requestID, time.Now().UTC(), sequence)
 	patch := ctrlclient.MergeFromWithOptions(base, ctrlclient.MergeFromWithOptimisticLock{})
 	return s.writer.Patch(ctx, run, patch)
 }
@@ -556,13 +589,139 @@ func projectRetry(rec *courierv1alpha1.RetryRequest) *RetryState {
 // — empty when the run records none or the stamp is zero, matching the
 // omitted or null wire field the console digests.
 func attemptPrecondition(run *courierv1alpha1.CoderRun) string {
+	return precondition.Token(string(run.Status.Phase), run.Status.Restarts, run.Status.HeadSHA, phaseEntryStamp(run))
+}
+
+// phaseEntryStamp renders the run's phase-entry stamp in the canonical JSON
+// form both digests are computed over — empty when the run records none or
+// the stamp is zero, matching the omitted or null wire field the console
+// digests.
+func phaseEntryStamp(run *courierv1alpha1.CoderRun) string {
 	entered := ""
 	if t := run.Status.PhaseEnteredAt; t != nil && !t.IsZero() {
 		if b, err := t.MarshalJSON(); err == nil {
 			entered = strings.Trim(string(b), `"`)
 		}
 	}
-	return precondition.Token(string(run.Status.Phase), run.Status.Restarts, run.Status.HeadSHA, entered)
+	return entered
+}
+
+// actionRequestIdentity names the request the run's action is currently bound
+// to: the live annotation value when it carries one, else the memory-only
+// identity in memoryRequestIdentity. It is the identity the read model's
+// lineage digest is computed over, so both surfaces name "the current
+// request" the same way.
+func actionRequestIdentity(run *courierv1alpha1.CoderRun, action string) string {
+	if run == nil {
+		return ""
+	}
+	switch action {
+	case actionRetry:
+		if id := run.Annotations[courierv1alpha1.RetryAnnotation]; id != "" {
+			return id
+		}
+	case actionSoftStop:
+		if id := run.Annotations[courierv1alpha1.SoftStopAnnotation]; id != "" {
+			return id
+		}
+	}
+	return memoryRequestIdentity(run, action)
+}
+
+// memoryRequestIdentity names the request from fallback memory alone: whichever
+// of the last request ID this API accepted (recorded at acceptance time, so it
+// survives a withdrawal that lands before the controller observes the request)
+// and the controller-retained last-observed ID is newer, by write sequence
+// when both carry one and by stamp otherwise, else the durable record's ID.
+// A fixed precedence between the two memories would misorder interleaved API
+// and kubectl writes: an acceptance after the controller observed a kubectl
+// value must win, and so must an observation after an acceptance. The
+// retained IDs outrank the record: a record is never cleared and may name an
+// older request when a newer one was accepted but not yet recorded.
+func memoryRequestIdentity(run *courierv1alpha1.CoderRun, action string) string {
+	switch action {
+	case actionRetry:
+		accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
+		retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastRetryRequestAt)
+		if id := precondition.NewerRequestIDSequenced(accepted, run.Status.LastRetryRequestID, acceptedSeq, run.Status.LastRetryRequestSequence, acceptedAt, retainedAt, acceptedStamped, retainedStamped); id != "" {
+			return id
+		}
+		if rec := run.Status.RetryRequest; rec != nil {
+			return rec.ID
+		}
+	case actionSoftStop:
+		accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastControlRequestAnnotation])
+		retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastControlRequestAt)
+		if id := precondition.NewerRequestIDSequenced(accepted, run.Status.LastControlRequestID, acceptedSeq, run.Status.LastControlRequestSequence, acceptedAt, retainedAt, acceptedStamped, retainedStamped); id != "" {
+			return id
+		}
+		if rec := run.Status.ControlRequest; rec != nil {
+			return rec.ID
+		}
+	}
+	return ""
+}
+
+// actionRequestIdentityWithGeneration resolves the current request ID and
+// the generation binding the lineage to its occurrence: the higher write
+// sequence among the last-accepted and retained memories, when either names
+// the resolved ID. A later observation of a different ID advances the
+// generation, so restoring an earlier ID does not resurrect its original
+// lineage. The read model computes the same pair.
+func actionRequestIdentityWithGeneration(run *courierv1alpha1.CoderRun, action string) (string, string) {
+	id := actionRequestIdentity(run, action)
+	if run == nil {
+		return "", ""
+	}
+	switch action {
+	case actionRetry:
+		acceptedID, _, _, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
+		return id, precondition.OccurrenceGeneration(acceptedID, acceptedSeq, run.Status.LastRetryRequestID, run.Status.LastRetryRequestSequence, id)
+	case actionSoftStop:
+		acceptedID, _, _, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastControlRequestAnnotation])
+		return id, precondition.OccurrenceGeneration(acceptedID, acceptedSeq, run.Status.LastControlRequestID, run.Status.LastControlRequestSequence, id)
+	}
+	return id, ""
+}
+
+// actionLineage is the opaque lineage digest of the action's current request.
+// Only the digest leaves this function: the raw request ID never does.
+func actionLineage(run *courierv1alpha1.CoderRun, action string) string {
+	id, generation := actionRequestIdentityWithGeneration(run, action)
+	return precondition.LineageWithGeneration(action, id, generation)
+}
+
+// lineagePrecondition is the versioned precondition digest of the run's
+// attempt state bound to the action's current request lineage.
+func lineagePrecondition(run *courierv1alpha1.CoderRun, action string) string {
+	return precondition.LineageToken(
+		string(run.Status.Phase),
+		run.Status.Restarts,
+		run.Status.HeadSHA,
+		phaseEntryStamp(run),
+		actionLineage(run, action),
+	)
+}
+
+// preconditionMatches reports whether the caller's precondition still names
+// the target it confirmed.
+//
+// An absent precondition is the legacy wire and is not gated. A versioned
+// lineage token must equal the digest of this authoritative read's attempt
+// state bound to the action's current request lineage, so a delayed duplicate
+// of a superseded request — which the attempt state alone cannot distinguish —
+// is refused before it re-arms or clobbers the newer request. A legacy attempt
+// token keeps the previous behavior: it must equal the attempt-state digest
+// alone.
+func preconditionMatches(run *courierv1alpha1.CoderRun, action, token string) bool {
+	switch {
+	case token == "":
+		return true
+	case precondition.IsLineageToken(token):
+		return token == lineagePrecondition(run, action)
+	default:
+		return token == attemptPrecondition(run)
+	}
 }
 
 // projectControl projects the control request and whether it has been

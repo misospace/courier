@@ -410,6 +410,26 @@ type OperatorPatch struct {
 	// control pair), never write a record.
 	// +optional
 	ControlRequestAck json.RawMessage `json:"controlRequestAck,omitempty"`
+	// LastControlRequestID is the withdrawal-resistant memory of the most
+	// recent soft-stop request the controller observed on the annotation:
+	// emitted when the observed value changes to a non-empty one and never
+	// cleared, so a withdrawal cannot revert the action lineage to the
+	// no-request digest.
+	// +optional
+	LastControlRequestID string `json:"lastControlRequestId,omitempty"`
+	// LastControlRequestAt stamps when the controller observed
+	// LastControlRequestID, ordering that memory against the action
+	// API's stamped last-accepted annotation.
+	// +optional
+	LastControlRequestAt string `json:"lastControlRequestAt,omitempty"`
+	// LastControlRequestSequence is the resource version of the read that
+	// supplied the observation, the primary ordering key when both
+	// memories carry it.
+	// +optional
+	LastControlRequestSequence string `json:"lastControlRequestSequence,omitempty"`
+	// LastControlRequestWithdrawn is true once the controller has advanced the retained occurrence for a withdrawal of LastControlRequestID.
+	// +optional
+	LastControlRequestWithdrawn *bool `json:"lastControlRequestWithdrawn,omitempty"`
 	// Conditions is the operator-owned condition set, raw for the same
 	// merge-patch reason: removing the last condition requires an explicit
 	// null, which an omitted empty slice cannot express. Set it with
@@ -455,6 +475,26 @@ type OperatorPatch struct {
 	// predecessor's stale sub-keys under a JSON merge patch.
 	// +optional
 	RetryRequest *courierv1alpha1.RetryRequest `json:"retryRequest,omitempty"`
+	// LastRetryRequestID is the withdrawal-resistant memory of the most
+	// recent retry request the controller observed on the annotation:
+	// emitted when the observed value changes to a non-empty one and never
+	// cleared, so a withdrawal cannot revert the action lineage to an
+	// older durable record.
+	// +optional
+	LastRetryRequestID string `json:"lastRetryRequestId,omitempty"`
+	// LastRetryRequestAt stamps when the controller observed
+	// LastRetryRequestID, ordering that memory against the action
+	// API's stamped last-accepted annotation.
+	// +optional
+	LastRetryRequestAt string `json:"lastRetryRequestAt,omitempty"`
+	// LastRetryRequestSequence is the resource version of the read that
+	// supplied the observation, the primary ordering key when both
+	// memories carry it.
+	// +optional
+	LastRetryRequestSequence string `json:"lastRetryRequestSequence,omitempty"`
+	// LastRetryRequestWithdrawn is true once the controller has advanced the retained occurrence for a withdrawal of LastRetryRequestID.
+	// +optional
+	LastRetryRequestWithdrawn *bool `json:"lastRetryRequestWithdrawn,omitempty"`
 
 	// clearCIPark, clearCIRepair, clearCISettlement, clearCIParkDeferral,
 	// clearNoChangeSettleRetrySince, and clearEscalation distinguish a record

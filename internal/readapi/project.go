@@ -11,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+	"github.com/misospace/courier/internal/precondition"
 )
 
 // softStopDisarmedObservation reports whether the SoftStopObserved condition
@@ -873,7 +874,8 @@ func ProjectRunSummary(run *courierv1alpha1.CoderRun, opts Options) RunSummary {
 // durable retry record, the repair park and budget, and the lifecycle report
 // gate. The record's identity fields are source receipts: presence, state,
 // timestamps, and the closed refusal reason are everything a reader needs, and
-// no identity crosses this surface in any form.
+// no raw identity crosses this surface; only the opaque lineage digest does,
+// in ActionLineage.
 func projectSourceAttempt(run *courierv1alpha1.CoderRun) SourceAttemptHealth {
 	health := SourceAttemptHealth{
 		Posture:          SourceAttemptPostureNone,
@@ -908,6 +910,94 @@ func projectSourceAttempt(run *courierv1alpha1.CoderRun) SourceAttemptHealth {
 	return health
 }
 
+// projectActionLineage projects the opaque lineage of the request each guarded
+// action is currently bound to. The identity is the request the run records
+// now — the live annotation value when it carries one, else the newer of
+// the last request ID the action API accepted and the last observed request
+// ID retained across a withdrawal, else the durable record's ID — and only
+// its digest crosses this surface: the raw request ID and its receipt
+// never do. The main digests also bind the occurrence via the higher write
+// sequence among the last-accepted and retained memories when either names
+// the resolved ID, so re-accepting the same ID — or restoring it after a
+// later observation of another ID — yields a different lineage; the by-ID
+// digests are ID-only, for the console's double-submit exception.
+func projectActionLineage(run *courierv1alpha1.CoderRun) ActionLineage {
+	retryID, retryGeneration := retryRequestIdentity(run)
+	softStopID, softStopGeneration := softStopRequestIdentity(run)
+	return ActionLineage{
+		Retry:        precondition.LineageWithGeneration(precondition.ActionRetry, retryID, retryGeneration),
+		SoftStop:     precondition.LineageWithGeneration(precondition.ActionSoftStop, softStopID, softStopGeneration),
+		RetryByID:    precondition.Lineage(precondition.ActionRetry, retryID),
+		SoftStopByID: precondition.Lineage(precondition.ActionSoftStop, softStopID),
+	}
+}
+
+// requestGeneration binds a resolved identity to its occurrence: the higher
+// write sequence among the last-accepted and retained memories, when either
+// names the resolved ID. A later observation of a different ID advances the
+// generation, so restoring an earlier ID does not resurrect its original
+// lineage. The action API computes the same pair.
+func requestGeneration(raw, retainedID, retainedSeq, resolvedID string) string {
+	acceptedID, _, _, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(raw)
+	return precondition.OccurrenceGeneration(acceptedID, acceptedSeq, retainedID, retainedSeq, resolvedID)
+}
+
+// retryRequestIdentity names the request the run's retry is currently bound
+// to: the annotation value when it carries one, else whichever of the last
+// request ID the action API accepted (recorded at acceptance time, so it
+// survives a withdrawal that lands before the controller observes the
+// request) and the last observed request ID the controller retains across a
+// withdrawal is newer, by write sequence when both carry one and by stamp
+// otherwise, else the durable record's ID. The retained ID outranks the
+// record, which is never cleared and may name an older request when a newer
+// one was accepted but not yet recorded.
+// An empty result means no retry has ever been requested for this run.
+func retryRequestIdentity(run *courierv1alpha1.CoderRun) (string, string) {
+	if run == nil {
+		return "", ""
+	}
+	if id := run.Annotations[courierv1alpha1.RetryAnnotation]; id != "" {
+		return id, requestGeneration(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation], run.Status.LastRetryRequestID, run.Status.LastRetryRequestSequence, id)
+	}
+	accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
+	retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastRetryRequestAt)
+	if id := precondition.NewerRequestIDSequenced(accepted, run.Status.LastRetryRequestID, acceptedSeq, run.Status.LastRetryRequestSequence, acceptedAt, retainedAt, acceptedStamped, retainedStamped); id != "" {
+		return id, requestGeneration(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation], run.Status.LastRetryRequestID, run.Status.LastRetryRequestSequence, id)
+	}
+	if rec := run.Status.RetryRequest; rec != nil {
+		return rec.ID, requestGeneration(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation], run.Status.LastRetryRequestID, run.Status.LastRetryRequestSequence, rec.ID)
+	}
+	return "", ""
+}
+
+// softStopRequestIdentity names the request the run's soft-stop is currently
+// bound to: the annotation value when it carries one, else whichever of the
+// last request ID the action API accepted (recorded at acceptance time, so
+// it survives a withdrawal that lands before the controller observes the
+// request) and the last observed request ID the controller retains across a
+// withdrawal is newer, by write sequence when both carry one and by stamp
+// otherwise, else the durable record's ID. The retained ID outranks the
+// record, which may name an older request when a newer one was accepted but
+// not yet stamped, so the lineage never reverts to an older request or the
+// no-request digest.
+func softStopRequestIdentity(run *courierv1alpha1.CoderRun) (string, string) {
+	if run == nil {
+		return "", ""
+	}
+	if id := run.Annotations[courierv1alpha1.SoftStopAnnotation]; id != "" {
+		return id, requestGeneration(run.Annotations[courierv1alpha1.LastControlRequestAnnotation], run.Status.LastControlRequestID, run.Status.LastControlRequestSequence, id)
+	}
+	accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastControlRequestAnnotation])
+	retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastControlRequestAt)
+	if id := precondition.NewerRequestIDSequenced(accepted, run.Status.LastControlRequestID, acceptedSeq, run.Status.LastControlRequestSequence, acceptedAt, retainedAt, acceptedStamped, retainedStamped); id != "" {
+		return id, requestGeneration(run.Annotations[courierv1alpha1.LastControlRequestAnnotation], run.Status.LastControlRequestID, run.Status.LastControlRequestSequence, id)
+	}
+	if rec := run.Status.ControlRequest; rec != nil {
+		return rec.ID, requestGeneration(run.Annotations[courierv1alpha1.LastControlRequestAnnotation], run.Status.LastControlRequestID, run.Status.LastControlRequestSequence, rec.ID)
+	}
+	return "", ""
+}
+
 // ProjectRunDetail projects the single-run view. It is an allowlist: only the
 // fields copied below are ever served, and every free-form string passes
 // through boundTruncate.
@@ -929,6 +1019,9 @@ func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 	}
 	// Assigned before the nil guard so even a nil run carries the vocabulary's defaults.
 	detail.SourceAttempt = projectSourceAttempt(run)
+	// The lineage is always projected: a run with no request carries the
+	// lineage of "no request yet", so a confirmation always has one to bind.
+	detail.ActionLineage = projectActionLineage(run)
 	if run == nil {
 		return detail
 	}

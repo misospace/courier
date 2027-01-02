@@ -12,6 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+	"github.com/misospace/courier/internal/precondition"
 )
 
 var testNow = time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)
@@ -2332,5 +2333,331 @@ func TestEnvelopeRoundTrip(t *testing.T) {
 	}
 	if decoded.APIVersion != APIVersion || decoded.Kind != KindOverview || decoded.Payload.Namespace != "courier" {
 		t.Errorf("decoded envelope = %+v", decoded)
+	}
+}
+
+// TestActionLineageProjectsOpaqueRequestLineage pins the lineage block: it is
+// always present, it is the digest of the request the run currently carries
+// (the annotation value when it has one, else the durable record's ID), it
+// changes when that request changes, and the raw request ID never crosses.
+func TestActionLineageProjectsOpaqueRequestLineage(t *testing.T) {
+	// A run with no request at all still carries a lineage, so a confirmation
+	// prepared before any request exists has one to bind.
+	empty := ProjectRunDetail(nil, testOptions())
+	if empty.ActionLineage.Retry != precondition.Lineage(precondition.ActionRetry, "") {
+		t.Errorf("retry lineage of a nil run = %q, want the empty-request lineage", empty.ActionLineage.Retry)
+	}
+	if empty.ActionLineage.SoftStop != precondition.Lineage(precondition.ActionSoftStop, "") {
+		t.Errorf("soft-stop lineage of a nil run = %q, want the empty-request lineage", empty.ActionLineage.SoftStop)
+	}
+
+	run := runFixture("run", "src", "local", courierv1alpha1.PhaseFailed, testNow)
+	run.Annotations = map[string]string{courierv1alpha1.RetryAnnotation: "req-annotation"}
+	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{ID: "req-record", State: courierv1alpha1.RetryRequestStateRefused}
+	run.Status.ControlRequest = &courierv1alpha1.ControlRequest{ID: "ctrl-record", Kind: courierv1alpha1.ControlRequestSoftStop}
+
+	detail := ProjectRunDetail(&run, testOptions())
+	// The annotation names the request the run carries, so it is the identity
+	// the lineage is computed over; the record is the fallback.
+	if detail.ActionLineage.Retry != precondition.Lineage(precondition.ActionRetry, "req-annotation") {
+		t.Errorf("retry lineage = %q, want the annotation request's lineage", detail.ActionLineage.Retry)
+	}
+	if detail.ActionLineage.SoftStop != precondition.Lineage(precondition.ActionSoftStop, "ctrl-record") {
+		t.Errorf("soft-stop lineage = %q, want the record request's lineage", detail.ActionLineage.SoftStop)
+	}
+
+	// Without the annotation the durable record names the request.
+	delete(run.Annotations, courierv1alpha1.RetryAnnotation)
+	detail = ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.Retry != precondition.Lineage(precondition.ActionRetry, "req-record") {
+		t.Errorf("retry lineage = %q, want the record request's lineage", detail.ActionLineage.Retry)
+	}
+
+	// A new request changes the lineage, which is what a confirmation binds to.
+	run.Annotations[courierv1alpha1.RetryAnnotation] = "req-next"
+	detail = ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.Retry == precondition.Lineage(precondition.ActionRetry, "req-record") {
+		t.Error("a new request must change the retry lineage")
+	}
+
+	// A new durable record changes it too.
+	run.Status.ControlRequest = &courierv1alpha1.ControlRequest{ID: "ctrl-next", Kind: courierv1alpha1.ControlRequestSoftStop}
+	detail = ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.SoftStop == precondition.Lineage(precondition.ActionSoftStop, "ctrl-record") {
+		t.Error("a new record must change the soft-stop lineage")
+	}
+
+	// The block is always on the wire: a run with no request still states the
+	// lineage of "no request yet".
+	raw, err := json.Marshal(ProjectRunDetail(nil, testOptions()))
+	if err != nil {
+		t.Fatalf("marshal detail: %v", err)
+	}
+	if !strings.Contains(string(raw), `"actionLineage"`) {
+		t.Errorf("the lineage block must always be projected: %s", raw)
+	}
+
+	// The raw request IDs are receipts: they never cross this surface.
+	raw, err = json.Marshal(detail)
+	if err != nil {
+		t.Fatalf("marshal detail: %v", err)
+	}
+	for _, secret := range []string{"req-next", "req-record", "ctrl-record", "ctrl-next"} {
+		if strings.Contains(string(raw), secret) {
+			t.Errorf("request identity leak: %q appears in the projected run detail", secret)
+		}
+	}
+}
+
+// TestActionLineageFallsBackToLastObservedRequest pins the
+// withdrawal-resistant fallbacks: when the annotation is gone but the
+// controller retained the last observed request ID, the lineage names that
+// request instead of reverting to an older value. For soft-stop the retained
+// ID follows a cleared record; for retry it outranks the durable record,
+// which is never cleared and may name an older request when a newer one was
+// accepted but not yet recorded.
+func TestActionLineageFallsBackToLastObservedRequest(t *testing.T) {
+	run := runFixture("run", "src", "local", courierv1alpha1.PhaseFailed, testNow)
+	run.Status.LastControlRequestID = "ctrl-last"
+	run.Status.LastRetryRequestID = "req-last"
+	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{ID: "req-record", State: courierv1alpha1.RetryRequestStateRefused}
+
+	detail := ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.SoftStop != precondition.Lineage(precondition.ActionSoftStop, "ctrl-last") {
+		t.Errorf("soft-stop lineage = %q, want the last observed request's lineage", detail.ActionLineage.SoftStop)
+	}
+	if detail.ActionLineage.Retry != precondition.Lineage(precondition.ActionRetry, "req-last") {
+		t.Errorf("retry lineage = %q, want the last observed request's lineage, not the older record's", detail.ActionLineage.Retry)
+	}
+
+	// The annotation still wins over the retained ID.
+	run.Annotations = map[string]string{
+		courierv1alpha1.SoftStopAnnotation: "ctrl-annot",
+		courierv1alpha1.RetryAnnotation:    "req-annot",
+	}
+	detail = ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.SoftStop != precondition.Lineage(precondition.ActionSoftStop, "ctrl-annot") {
+		t.Errorf("soft-stop lineage = %q, want the annotation request's lineage", detail.ActionLineage.SoftStop)
+	}
+	if detail.ActionLineage.Retry != precondition.Lineage(precondition.ActionRetry, "req-annot") {
+		t.Errorf("retry lineage = %q, want the annotation request's lineage", detail.ActionLineage.Retry)
+	}
+	delete(run.Annotations, courierv1alpha1.SoftStopAnnotation)
+	delete(run.Annotations, courierv1alpha1.RetryAnnotation)
+	detail = ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.SoftStop != precondition.Lineage(precondition.ActionSoftStop, "ctrl-last") {
+		t.Errorf("soft-stop lineage = %q, want the last observed request's lineage", detail.ActionLineage.SoftStop)
+	}
+	if detail.ActionLineage.Retry != precondition.Lineage(precondition.ActionRetry, "req-last") {
+		t.Errorf("retry lineage = %q, want the last observed request's lineage", detail.ActionLineage.Retry)
+	}
+
+	// The retained ID still wins over an older live record: a newer
+	// annotation may have advanced it while the record still names the
+	// predecessor.
+	run.Status.ControlRequest = &courierv1alpha1.ControlRequest{ID: "ctrl-record", Kind: courierv1alpha1.ControlRequestSoftStop}
+	detail = ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.SoftStop != precondition.Lineage(precondition.ActionSoftStop, "ctrl-last") {
+		t.Errorf("soft-stop lineage = %q, want the last observed request's lineage, not the older record's", detail.ActionLineage.SoftStop)
+	}
+
+	// The retained IDs are receipts: they never cross this surface.
+	raw, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatalf("marshal detail: %v", err)
+	}
+	for _, secret := range []string{"ctrl-last", "req-last"} {
+		if strings.Contains(string(raw), secret) {
+			t.Errorf("request identity leak: %q appears in the projected run detail", secret)
+		}
+	}
+}
+
+// TestActionLineagePrefersAcceptedRequestAnnotation pins the acceptance-time
+// fallback: the last-accepted annotation the action API writes at acceptance
+// names the request even when no controller observation exists, and it
+// outranks the controller-retained status ID and the durable record. The live
+// annotation still outranks it, and the raw request IDs never cross.
+func TestActionLineagePrefersAcceptedRequestAnnotation(t *testing.T) {
+	run := runFixture("run", "src", "local", courierv1alpha1.PhaseFailed, testNow)
+	run.Annotations = map[string]string{
+		courierv1alpha1.LastRetryRequestAnnotation:   "req-accepted",
+		courierv1alpha1.LastControlRequestAnnotation: "ctrl-accepted",
+	}
+	run.Status.LastRetryRequestID = "req-observed"
+	run.Status.LastControlRequestID = "ctrl-observed"
+	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{ID: "req-record", State: courierv1alpha1.RetryRequestStateRefused}
+	run.Status.ControlRequest = &courierv1alpha1.ControlRequest{ID: "ctrl-record", Kind: courierv1alpha1.ControlRequestSoftStop}
+
+	detail := ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.Retry != precondition.Lineage(precondition.ActionRetry, "req-accepted") {
+		t.Errorf("retry lineage = %q, want the accepted request's lineage, not the observed ID or the older record", detail.ActionLineage.Retry)
+	}
+	if detail.ActionLineage.SoftStop != precondition.Lineage(precondition.ActionSoftStop, "ctrl-accepted") {
+		t.Errorf("soft-stop lineage = %q, want the accepted request's lineage, not the observed ID or the older record", detail.ActionLineage.SoftStop)
+	}
+
+	// The live annotation still outranks the accepted request.
+	run.Annotations[courierv1alpha1.RetryAnnotation] = "req-live"
+	run.Annotations[courierv1alpha1.SoftStopAnnotation] = "ctrl-live"
+	detail = ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.Retry != precondition.Lineage(precondition.ActionRetry, "req-live") {
+		t.Errorf("retry lineage = %q, want the live annotation's lineage", detail.ActionLineage.Retry)
+	}
+	if detail.ActionLineage.SoftStop != precondition.Lineage(precondition.ActionSoftStop, "ctrl-live") {
+		t.Errorf("soft-stop lineage = %q, want the live annotation's lineage", detail.ActionLineage.SoftStop)
+	}
+
+	// The accepted request IDs are receipts: they never cross this surface.
+	raw, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatalf("marshal detail: %v", err)
+	}
+	for _, secret := range []string{"req-accepted", "ctrl-accepted"} {
+		if strings.Contains(string(raw), secret) {
+			t.Errorf("request identity leak: %q appears in the projected run detail", secret)
+		}
+	}
+}
+
+// TestActionLineageOrdersStampedMemoriesByTime pins that a stamped
+// controller observation newer than the stamped acceptance names the
+// observed request, and the reverse ordering names the accepted one.
+func TestActionLineageOrdersStampedMemoriesByTime(t *testing.T) {
+	earlier := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	later := earlier.Add(time.Minute)
+	run := runFixture("run", "src", "local", courierv1alpha1.PhaseFailed, testNow)
+	run.Annotations = map[string]string{
+		courierv1alpha1.LastRetryRequestAnnotation:   precondition.EncodeAcceptedRequest("req-accepted", earlier),
+		courierv1alpha1.LastControlRequestAnnotation: precondition.EncodeAcceptedRequest("ctrl-accepted", earlier),
+	}
+	run.Status.LastRetryRequestID = "req-observed"
+	run.Status.LastControlRequestID = "ctrl-observed"
+	run.Status.LastRetryRequestAt = precondition.EncodeStamp(later)
+	run.Status.LastControlRequestAt = precondition.EncodeStamp(later)
+
+	detail := ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.Retry != precondition.Lineage(precondition.ActionRetry, "req-observed") {
+		t.Errorf("retry lineage = %q, want the newer observed request", detail.ActionLineage.Retry)
+	}
+	if detail.ActionLineage.SoftStop != precondition.Lineage(precondition.ActionSoftStop, "ctrl-observed") {
+		t.Errorf("soft-stop lineage = %q, want the newer observed request", detail.ActionLineage.SoftStop)
+	}
+
+	run.Status.LastRetryRequestAt = precondition.EncodeStamp(earlier.Add(-time.Minute))
+	run.Status.LastControlRequestAt = precondition.EncodeStamp(earlier.Add(-time.Minute))
+	detail = ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.Retry != precondition.Lineage(precondition.ActionRetry, "req-accepted") {
+		t.Errorf("retry lineage = %q, want the newer accepted request", detail.ActionLineage.Retry)
+	}
+	if detail.ActionLineage.SoftStop != precondition.Lineage(precondition.ActionSoftStop, "ctrl-accepted") {
+		t.Errorf("soft-stop lineage = %q, want the newer accepted request", detail.ActionLineage.SoftStop)
+	}
+}
+
+// TestActionLineageOrdersSequencedMemoriesBySequence pins sequence-first
+// ordering: a higher sequence wins despite an earlier stamp, in both
+// directions.
+func TestActionLineageOrdersSequencedMemoriesBySequence(t *testing.T) {
+	earlier := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	later := earlier.Add(time.Minute)
+	run := runFixture("run", "src", "local", courierv1alpha1.PhaseFailed, testNow)
+	run.Annotations = map[string]string{
+		courierv1alpha1.LastRetryRequestAnnotation:   precondition.EncodeAcceptedRequestWithSequence("req-accepted", earlier, "20"),
+		courierv1alpha1.LastControlRequestAnnotation: precondition.EncodeAcceptedRequestWithSequence("ctrl-accepted", earlier, "20"),
+	}
+	run.Status.LastRetryRequestID = "req-observed"
+	run.Status.LastControlRequestID = "ctrl-observed"
+	run.Status.LastRetryRequestAt = precondition.EncodeStamp(later)
+	run.Status.LastControlRequestAt = precondition.EncodeStamp(later)
+	run.Status.LastRetryRequestSequence = "10"
+	run.Status.LastControlRequestSequence = "10"
+
+	detail := ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.Retry != precondition.LineageWithGeneration(precondition.ActionRetry, "req-accepted", "20") {
+		t.Errorf("retry lineage = %q, want the higher-sequence accepted request, generation-bound by sequence 20", detail.ActionLineage.Retry)
+	}
+	if detail.ActionLineage.SoftStop != precondition.LineageWithGeneration(precondition.ActionSoftStop, "ctrl-accepted", "20") {
+		t.Errorf("soft-stop lineage = %q, want the higher-sequence accepted request, generation-bound by sequence 20", detail.ActionLineage.SoftStop)
+	}
+	if detail.ActionLineage.RetryByID != precondition.Lineage(precondition.ActionRetry, "req-accepted") {
+		t.Errorf("retry by-ID lineage = %q, want the ID-only accepted request lineage", detail.ActionLineage.RetryByID)
+	}
+	if detail.ActionLineage.SoftStopByID != precondition.Lineage(precondition.ActionSoftStop, "ctrl-accepted") {
+		t.Errorf("soft-stop by-ID lineage = %q, want the ID-only accepted request lineage", detail.ActionLineage.SoftStopByID)
+	}
+}
+
+// TestActionLineageBindsOccurrenceByLastAcceptedSequence pins that re-accepting
+// the same request ID under a new last-accepted sequence changes the main
+// lineage while the by-ID digest stays the same.
+func TestActionLineageBindsOccurrenceByLastAcceptedSequence(t *testing.T) {
+	at := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	run := runFixture("run", "src", "local", courierv1alpha1.PhaseFailed, testNow)
+	run.Annotations = map[string]string{
+		courierv1alpha1.RetryAnnotation:              "req-same",
+		courierv1alpha1.LastRetryRequestAnnotation:   precondition.EncodeAcceptedRequestWithSequence("req-same", at, "10"),
+		courierv1alpha1.LastControlRequestAnnotation: precondition.EncodeAcceptedRequestWithSequence("ctrl-same", at, "10"),
+	}
+
+	first := ProjectRunDetail(&run, testOptions())
+	if first.ActionLineage.Retry != precondition.LineageWithGeneration(precondition.ActionRetry, "req-same", "10") {
+		t.Fatalf("first retry lineage = %q, want sequence-10 generation-bound lineage", first.ActionLineage.Retry)
+	}
+	if first.ActionLineage.SoftStop != precondition.LineageWithGeneration(precondition.ActionSoftStop, "ctrl-same", "10") {
+		t.Fatalf("first soft-stop lineage = %q, want sequence-10 generation-bound lineage", first.ActionLineage.SoftStop)
+	}
+
+	run.Annotations[courierv1alpha1.LastRetryRequestAnnotation] = precondition.EncodeAcceptedRequestWithSequence("req-same", at, "20")
+	run.Annotations[courierv1alpha1.LastControlRequestAnnotation] = precondition.EncodeAcceptedRequestWithSequence("ctrl-same", at, "20")
+
+	second := ProjectRunDetail(&run, testOptions())
+	if second.ActionLineage.Retry == first.ActionLineage.Retry {
+		t.Error("re-accepting the same retry ID under a new sequence must change the lineage")
+	}
+	if second.ActionLineage.SoftStop == first.ActionLineage.SoftStop {
+		t.Error("re-accepting the same soft-stop ID under a new sequence must change the lineage")
+	}
+	if second.ActionLineage.Retry != precondition.LineageWithGeneration(precondition.ActionRetry, "req-same", "20") {
+		t.Errorf("second retry lineage = %q, want sequence-20 generation-bound lineage", second.ActionLineage.Retry)
+	}
+	if second.ActionLineage.RetryByID != first.ActionLineage.RetryByID || second.ActionLineage.SoftStopByID != first.ActionLineage.SoftStopByID {
+		t.Error("by-ID digests must not change when only the acceptance sequence changes")
+	}
+	if second.ActionLineage.RetryByID != precondition.Lineage(precondition.ActionRetry, "req-same") {
+		t.Errorf("retry by-ID lineage = %q, want the ID-only lineage", second.ActionLineage.RetryByID)
+	}
+}
+
+// TestActionLineageGenerationAdvancesAfterInterveningObservation pins the
+// restore case: the live ID is the originally accepted one, but a later
+// controller observation of a different ID intervened, so the lineage
+// generation advances to the observation's sequence instead of resurrecting
+// the original acceptance's.
+func TestActionLineageGenerationAdvancesAfterInterveningObservation(t *testing.T) {
+	at := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	run := runFixture("run", "src", "local", courierv1alpha1.PhaseFailed, testNow)
+	run.Annotations = map[string]string{
+		courierv1alpha1.RetryAnnotation:              "req-a",
+		courierv1alpha1.SoftStopAnnotation:           "ss-a",
+		courierv1alpha1.LastRetryRequestAnnotation:   precondition.EncodeAcceptedRequestWithSequence("req-a", at, "10"),
+		courierv1alpha1.LastControlRequestAnnotation: precondition.EncodeAcceptedRequestWithSequence("ss-a", at, "10"),
+	}
+	run.Status.LastRetryRequestID = "req-b"
+	run.Status.LastControlRequestID = "ss-b"
+	run.Status.LastRetryRequestAt = precondition.EncodeStamp(at.Add(time.Minute))
+	run.Status.LastControlRequestAt = precondition.EncodeStamp(at.Add(time.Minute))
+	run.Status.LastRetryRequestSequence = "20"
+	run.Status.LastControlRequestSequence = "20"
+
+	detail := ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.Retry != precondition.LineageWithGeneration(precondition.ActionRetry, "req-a", "20") {
+		t.Errorf("retry lineage = %q, want generation-bound by intervening sequence 20", detail.ActionLineage.Retry)
+	}
+	if detail.ActionLineage.SoftStop != precondition.LineageWithGeneration(precondition.ActionSoftStop, "ss-a", "20") {
+		t.Errorf("soft-stop lineage = %q, want generation-bound by intervening sequence 20", detail.ActionLineage.SoftStop)
+	}
+	if detail.ActionLineage.RetryByID != precondition.Lineage(precondition.ActionRetry, "req-a") {
+		t.Errorf("retry by-ID lineage = %q, want the ID-only lineage", detail.ActionLineage.RetryByID)
 	}
 }

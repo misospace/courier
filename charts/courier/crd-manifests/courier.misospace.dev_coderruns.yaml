@@ -1069,6 +1069,65 @@ spec:
               lastCommit:
                 description: LastCommit is the last commit pushed to the work branch.
                 type: string
+              lastControlRequestAt:
+                description: |-
+                  LastControlRequestAt is the RFC3339Nano instant when the controller
+                  observed the request LastControlRequestID names. Sub-second
+                  precision orders that memory against the action API's stamped
+                  last-accepted annotation: whichever stamp is later names the
+                  current request.
+                type: string
+              lastControlRequestId:
+                description: |-
+                  LastControlRequestID records the most recent soft-stop request ID the
+                  controller has observed on the annotation, retained after the request is
+                  withdrawn so the action lineage never reverts to the no-request digest
+                  across a withdrawal. It is recorded on each distinct annotation value,
+                  even when no record is stamped, and is never cleared by the controller.
+                maxLength: 128
+                type: string
+              lastControlRequestSequence:
+                description: |-
+                  LastControlRequestSequence is the resource version of the read that
+                  supplied the observation LastControlRequestID names, the primary
+                  ordering key against the action API's last-accepted sequence when
+                  both memories carry one.
+                type: string
+              lastControlRequestWithdrawn:
+                description: LastControlRequestWithdrawn is true once the controller
+                  has advanced the retained occurrence for a withdrawal of LastControlRequestID;
+                  cleared when a live annotation value is observed again.
+                type: boolean
+              lastRetryRequestAt:
+                description: |-
+                  LastRetryRequestAt is the RFC3339Nano instant when the controller
+                  observed the request LastRetryRequestID names. Sub-second
+                  precision orders that memory against the action API's stamped
+                  last-accepted annotation: whichever stamp is later names the
+                  current request.
+                type: string
+              lastRetryRequestId:
+                description: |-
+                  LastRetryRequestID records the most recent retry request ID the
+                  controller has observed on the annotation, retained after the request
+                  is withdrawn so the action lineage never reverts to an older durable
+                  record across a withdrawal. It is recorded on each distinct annotation
+                  value, even when no record is stamped, and is never cleared by the
+                  controller.
+                maxLength: 128
+                type: string
+              lastRetryRequestSequence:
+                description: |-
+                  LastRetryRequestSequence is the resource version of the read that
+                  supplied the observation LastRetryRequestID names, the primary
+                  ordering key against the action API's last-accepted sequence when
+                  both memories carry one.
+                type: string
+              lastRetryRequestWithdrawn:
+                description: LastRetryRequestWithdrawn is true once the controller
+                  has advanced the retained occurrence for a withdrawal of LastRetryRequestID;
+                  cleared when a live annotation value is observed again.
+                type: boolean
               lifecycleReportActiveRetryToken:
                 description: LifecycleReportActiveRetryToken persists an explicit
                   retry token while its report is transiently retrying.

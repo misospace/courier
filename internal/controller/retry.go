@@ -22,6 +22,7 @@ import (
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/forge"
 	courierlog "github.com/misospace/courier/internal/log"
+	"github.com/misospace/courier/internal/precondition"
 	"github.com/misospace/courier/internal/source"
 )
 
@@ -96,6 +97,39 @@ func retryIdempotencyKey(run *courierv1alpha1.CoderRun, requestID string) string
 	return key
 }
 
+// observationSupersedesAccepted reports whether observing liveID is newer
+// than the API's last-accepted memory, mirroring NewerRequestID's ordering:
+// refresh only when the accepted memory would currently win over the
+// retained observation. When both sequences parse, the higher sequence
+// decides (strictly); equal or missing sequences fall back to stamps. An
+// absent accepted memory supersedes nothing once the retained stamp
+// exists, and a stamped retained stamp already outranks an unstamped
+// accepted value, so neither case may refresh — refreshing there would
+// re-patch on every reconcile.
+func observationSupersedesAccepted(liveID, acceptedID string, acceptedAt time.Time, acceptedStamped bool, retainedAt time.Time, retainedStamped bool, acceptedSeq, retainedSeq string) bool {
+	if liveID == "" || liveID == acceptedID {
+		return false
+	}
+	if acceptedID == "" {
+		return !retainedStamped
+	}
+	if acceptedNum, errA := strconv.ParseUint(acceptedSeq, 10, 64); errA == nil {
+		if retainedNum, errR := strconv.ParseUint(retainedSeq, 10, 64); errR == nil && acceptedNum != retainedNum {
+			return acceptedNum > retainedNum
+		}
+	}
+	switch {
+	case acceptedStamped && retainedStamped:
+		return acceptedAt.After(retainedAt)
+	case acceptedStamped && !retainedStamped:
+		return true
+	case !acceptedStamped && retainedStamped:
+		return false
+	default:
+		return true
+	}
+}
+
 // syncRetry is the controller's translation of the RetryAnnotation into the
 // operator-owned status.retryRequest record and its four-state machine —
 // Requested, then one of the settled Requeued, Moot, Refused. It is the sole
@@ -112,6 +146,42 @@ func (r *CoderRunReconciler) syncRetry(ctx context.Context, run *courierv1alpha1
 	record := run.Status.RetryRequest
 	annotation := run.Annotations[courierv1alpha1.RetryAnnotation]
 
+	// Persist the lineage for accepted annotation changes independently of
+	// controller recording: record the annotation value as the last-seen
+	// request ID even when this reconcile only settles an outstanding record
+	// or defers the new request. This keeps the action lineage from reverting
+	// to an older durable record across a withdrawal that lands before the
+	// controller records the newer request. The stamp refreshes on every
+	// observation that supersedes the API's last-accepted memory, even when
+	// the retained ID already names the live value: observing the same ID
+	// after an acceptance of a different ID proves the live value is newer
+	// than that acceptance, and a stale retained stamp would let the
+	// acceptance win after the live value is withdrawn. The write is fenced
+	// to the resource version that supplied the annotation, so a concurrent
+	// acceptance between the read and the patch rejects it and the error
+	// requeues for a fresh read.
+	if validRetryRequestID(annotation) {
+		accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
+		retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastRetryRequestAt)
+		if run.Status.LastRetryRequestID != annotation ||
+			observationSupersedesAccepted(annotation, accepted, acceptedAt, acceptedStamped, retainedAt, retainedStamped, acceptedSeq, run.Status.LastRetryRequestSequence) {
+			before := run.DeepCopy()
+			run.Status.LastRetryRequestID = annotation
+			run.Status.LastRetryRequestAt = precondition.EncodeStamp(r.clock())
+			run.Status.LastRetryRequestSequence = before.ResourceVersion
+			run.Status.LastRetryRequestWithdrawn = false
+			if err := r.patchStatusObserved(ctx, before, run); err != nil {
+				return ctrl.Result{}, true, err
+			}
+		} else if run.Status.LastRetryRequestWithdrawn {
+			before := run.DeepCopy()
+			run.Status.LastRetryRequestWithdrawn = false
+			if err := r.patchStatusObserved(ctx, before, run); err != nil {
+				return ctrl.Result{}, true, err
+			}
+		}
+	}
+
 	// Resolve any outstanding Requested record first. Its source call may already
 	// have committed, so it is driven to a settled state — replaying its
 	// idempotency key — before any newer annotation value is considered. A changed
@@ -122,8 +192,27 @@ func (r *CoderRunReconciler) syncRetry(ctx context.Context, run *courierv1alpha1
 
 	// A valid new request is required to open or refuse anything; an absent or
 	// invalid annotation over no pending record leaves the run to its ordinary
-	// terminal dispatch.
+	// terminal dispatch. An absent annotation over a retained observation is
+	// an observed withdrawal: advance the retained occurrence, as the
+	// soft-stop withdrawal does, so a re-add of the same ID does not
+	// resurrect the pre-withdrawal lineage. The withdrawn flag makes the
+	// advance once-only.
 	if !validRetryRequestID(annotation) {
+		if annotation == "" && run.Status.LastRetryRequestID != "" && !run.Status.LastRetryRequestWithdrawn {
+			accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
+			retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastRetryRequestAt)
+			if precondition.NewerRequestIDSequenced(accepted, run.Status.LastRetryRequestID, acceptedSeq, run.Status.LastRetryRequestSequence, acceptedAt, retainedAt, acceptedStamped, retainedStamped) == run.Status.LastRetryRequestID {
+				if beforeRV, err := strconv.ParseUint(run.ResourceVersion, 10, 64); err == nil && beforeRV > 0 {
+					before := run.DeepCopy()
+					run.Status.LastRetryRequestAt = precondition.EncodeStamp(r.clock())
+					run.Status.LastRetryRequestSequence = before.ResourceVersion
+					run.Status.LastRetryRequestWithdrawn = true
+					if err := r.patchStatusObserved(ctx, before, run); err != nil {
+						return ctrl.Result{}, true, err
+					}
+				}
+			}
+		}
 		return ctrl.Result{}, false, nil
 	}
 
@@ -211,7 +300,9 @@ func (r *CoderRunReconciler) beginRetry(ctx context.Context, run *courierv1alpha
 
 	// Persist Requested before the source call. From here the request is durable
 	// intent that a later reconcile replays under the same key, so a crash before
-	// or during the call loses nothing.
+	// or during the call loses nothing. The lineage observation for requestID
+	// was already persisted, fenced, by syncRetry's observation block over the
+	// same annotation; re-stamping it here would write from a stale read.
 	before := run.DeepCopy()
 	now := r.clock().UTC()
 	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{
@@ -280,6 +371,17 @@ func (r *CoderRunReconciler) callRequeue(ctx context.Context, run *courierv1alph
 		// imitation.
 		successor := ""
 		if result.ControllerMaterializesSuccessor && result.AttemptID != "" {
+			// Prove the incarnation is unchanged before creating anything
+			// from the stale read: a run deleted and recreated under the
+			// same name while the source call was in flight must not gain
+			// a successor minted from its predecessor's spec and UID.
+			if ok, err := r.rereadSameIncarnation(ctx, run); err != nil {
+				return ctrl.Result{}, true, err
+			} else if !ok {
+				log.FromContext(ctx).V(1).Info("retry successor dropped: the run incarnation was replaced while the source call was in flight",
+					"run", run.Name, "requestID", record.ID)
+				return ctrl.Result{}, true, nil
+			}
 			name, err := r.materializeRetrySuccessor(ctx, run, result.AttemptID)
 			if err != nil {
 				return ctrl.Result{}, true, err
@@ -338,6 +440,18 @@ func normalizeRetryAttemptID(ctx context.Context, run *courierv1alpha1.CoderRun,
 	return ""
 }
 
+// rereadSameIncarnation re-reads run through the live reader and reports
+// whether the incarnation is unchanged. The re-read refreshes run on match;
+// on mismatch the caller must drop any side effect derived from the stale
+// read instead of fenced-writing onto the replacement.
+func (r *CoderRunReconciler) rereadSameIncarnation(ctx context.Context, run *courierv1alpha1.CoderRun) (bool, error) {
+	uid := run.UID
+	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(run), run); err != nil {
+		return false, err
+	}
+	return run.UID == uid, nil
+}
+
 // settleRetryOutcome overwrites the Requested record with its settled state — same
 // ID and RequestedAt, new state, bounded reason, optional attempt identity, and a
 // settled timestamp — mirrors the condition, and records one event and one metric.
@@ -347,8 +461,37 @@ func normalizeRetryAttemptID(ctx context.Context, run *courierv1alpha1.CoderRun,
 // The record's serialization always carries reason and settledAt, so a later
 // replacement Requested clears this record's sub-keys under a merge patch.
 func (r *CoderRunReconciler) settleRetryOutcome(ctx context.Context, run *courierv1alpha1.CoderRun, record *courierv1alpha1.RetryRequest, state courierv1alpha1.RetryRequestState, reason, attemptID, successor string) (ctrl.Result, bool, error) {
+	// Re-read through the live reader before settling: the lineage observation
+	// written below is fenced to the resource version that supplied it, and
+	// earlier writes in this reconcile may already have moved the version past
+	// the reconcile's read. The re-read must also prove the incarnation is
+	// unchanged: a run deleted and recreated under the same name while the
+	// source call was in flight would otherwise hand the old outcome to the
+	// replacement, whose UID and version the fence would then satisfy.
+	if ok, err := r.rereadSameIncarnation(ctx, run); err != nil {
+		return ctrl.Result{}, true, err
+	} else if !ok {
+		log.FromContext(ctx).V(1).Info("retry settlement dropped: the run incarnation was replaced while the source call was in flight",
+			"run", run.Name, "requestID", record.ID)
+		return ctrl.Result{}, true, nil
+	}
 	before := run.DeepCopy()
 	now := r.clock().UTC()
+	// A newer annotation may already have advanced the retained ID while
+	// this record settled; never regress it to the settling record's ID.
+	// When the live annotation still names the settling record but an API
+	// acceptance of a different ID outranks the retained stamp, this
+	// observation is newer than that acceptance, so refresh the stamp.
+	if run.Status.LastRetryRequestID == "" || run.Status.LastRetryRequestID == record.ID {
+		run.Status.LastRetryRequestID = record.ID
+		accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
+		retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastRetryRequestAt)
+		if run.Status.LastRetryRequestAt == "" ||
+			observationSupersedesAccepted(run.Annotations[courierv1alpha1.RetryAnnotation], accepted, acceptedAt, acceptedStamped, retainedAt, retainedStamped, acceptedSeq, run.Status.LastRetryRequestSequence) {
+			run.Status.LastRetryRequestAt = precondition.EncodeStamp(now)
+			run.Status.LastRetryRequestSequence = run.ResourceVersion
+		}
+	}
 	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{
 		ID:          record.ID,
 		RequestedAt: record.RequestedAt,
@@ -358,7 +501,7 @@ func (r *CoderRunReconciler) settleRetryOutcome(ctx context.Context, run *courie
 		SettledAt:   &metav1.Time{Time: now},
 	}
 	setRetryCondition(run, state, reason, r.clock(), run.Generation)
-	if err := r.patchStatus(ctx, before, run); err != nil {
+	if err := r.patchStatusObserved(ctx, before, run); err != nil {
 		return ctrl.Result{}, true, err
 	}
 	r.observeRetry(run, retryMetricOutcome(state))
@@ -411,6 +554,8 @@ func (r *CoderRunReconciler) materializeRetrySuccessor(ctx context.Context, run 
 
 // writeRetryRefusal records a core, pre-dispatch refusal as a settled Refused
 // request with its bounded reason. No source call is made and nothing requeues.
+// The lineage observation for requestID was already persisted, fenced, by
+// syncRetry's observation block over the same annotation.
 func (r *CoderRunReconciler) writeRetryRefusal(ctx context.Context, run *courierv1alpha1.CoderRun, requestID, reason string) (ctrl.Result, bool, error) {
 	before := run.DeepCopy()
 	now := r.clock().UTC()

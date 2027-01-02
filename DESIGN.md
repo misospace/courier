@@ -1834,7 +1834,29 @@ before the controller stamps the record, so an annotation left armed in that gap
 is remembered as disarmed too, and the replacement is never handed it. The
 condition clears on a fresh annotation or acknowledgement, and the operator drops
 `status.controlRequest` when the run reaches a terminal phase. Re-targeting
-requires a new annotation value.
+requires a new annotation value. Every observed annotation value also records
+the request ID in `status.lastControlRequestId` — even when no record is
+stamped — which withdrawal and terminal clearing never remove: with the record
+gone the action lineage's identity falls back to it, so the lineage never
+reverts to the no-request digest and a delayed duplicate of a withdrawn request
+cannot re-arm. The action API independently records each request it accepts in
+annotation `courier.misospace.dev/last-control-request`, stamped with the
+acceptance instant, in the same optimistic patch as the live annotation: the
+identity chain is live annotation, then the newer of this acceptance-time
+annotation and `status.lastControlRequestId` (ordered by the write
+sequence — the resource version of the read that supplied each memory —
+when both carry one and differ, otherwise by stamp, the acceptance instant against
+`status.lastControlRequestAt`), then the
+durable record, so a withdrawal that lands before any controller observation
+cannot revert the lineage either, and neither can a kubectl write observed
+by the controller superseding an older acceptance. The lineage digest also
+binds the occurrence via the higher write sequence among the last-accepted
+and retained memories when either names the resolved ID, so re-accepting
+the same ID, or restoring it after a later observation of another ID,
+yields a different lineage. An observed withdrawal advances the retained
+sequence to the withdrawal read's resource version when the retained
+memory still names the resolved request, so a re-add of the same ID stamps
+fresh on a different lineage from the withdrawn occurrence.
 
 **Acknowledgement and idempotency.** The annotation value is the opaque request
 ID. If `status.controlRequest.id` already equals the current annotation value,
@@ -1919,7 +1941,26 @@ is an opaque request ID, the same shape as the soft-stop ID. The controller alon
 translates it into the operator-owned `status.retryRequest` record `{id,
 requestedAt, state, reason?, attemptID?, settledAt?}` and is its sole writer. An
 invalid or empty annotation over no outstanding record writes nothing and consumes
-nothing; correcting it is the operator's to do.
+nothing; correcting it is the operator's to do. Every observed annotation value
+also records the request ID in `status.lastRetryRequestId` — even when no record
+is stamped — which withdrawal never removes: with the annotation gone the action
+lineage's identity falls back to it ahead of the durable record, so the lineage
+never reverts to an older record and a delayed duplicate of a withdrawn request
+cannot re-arm. The action API independently records each request it accepts in
+annotation `courier.misospace.dev/last-retry-request`, stamped with the
+acceptance instant, in the same optimistic patch as the live annotation: the
+identity chain is live annotation, then the newer of this acceptance-time
+annotation and `status.lastRetryRequestId` (ordered by the write
+sequence — the resource version of the read that supplied each memory —
+when both carry one and differ, otherwise by stamp, the acceptance instant against
+`status.lastRetryRequestAt`), then the durable
+record, so a withdrawal that lands before any controller observation cannot
+revert the lineage either, and neither can a kubectl write observed by the
+controller superseding an older acceptance. The lineage digest also binds
+the occurrence via the higher write sequence among the last-accepted and
+retained memories when either names the resolved ID, so re-accepting the
+same ID, or restoring it after a later observation of another ID, yields a
+different lineage.
 
 **A four-state machine, durable before dispatch.** `state` is CRD-enum-closed to
 `Requested`, `Requeued`, `Moot`, `Refused`. A fresh request that clears the core
@@ -2005,7 +2046,9 @@ the predecessor's retry surface for good; a new annotation value over it is refu
 `already-requeued` **in events only** — announced at most once per distinct value
 via a metadata marker, never by rewriting the settled status record. A fresh value
 over a settled `Refused`/`Moot` record replaces it, so an operator who fixed the
-blocker can ask again.
+blocker can ask again. A delayed duplicate of a superseded request is not a fresh
+confirmation: the action API's versioned lineage-bound precondition refuses it as
+`stale-target` before any annotation write.
 
 **Retry holds the reap gate.** A run carrying an outstanding `Requested` record is
 not reap-eligible and deletion is held while it stands, because deletion would
@@ -4109,9 +4152,11 @@ and the bounded refusal reason are all the projection serves: an operator
 reads which settlement a record is in and never gets a receipt handle. A
 state or reason this vocabulary does not know reads as unknown, and a repair
 count the run never recorded stays absent rather than zero. The detail also
-projects the live soft-stop control record — requested, acknowledged, or none —
-so the guarded control's state is readable without a mutation, and the request
-ID stays a receipt there too. The console still
+projects an opaque lineage digest per guarded action (`actionLineage`) so a
+confirmation can bind to the request lineage it saw without exposing the raw
+request ID. The detail projects the live soft-stop control record — requested,
+acknowledged, or none — so the guarded control's state is readable without a
+mutation, and the raw request ID stays a receipt there too. The console still
 probes the read API's `/healthz` path for the page backend note when
 `--backend-url` is configured.
 The console additionally carries a bounded
@@ -4171,15 +4216,32 @@ never from the browser, so a crafted form cannot aim at another namespace. Each
 confirmation mints one opaque request id and embeds it in the form; a double
 submit replays it (an idempotent `already-requested`) and a fresh confirmation
 mints a new one, while the action API's own request-id keying is what keeps the
-durable intent. The form also carries an opaque precondition over the run's
-phase, restart count, head, and phase-entry stamp; the submit recomputes it from
-its own fresh read and refuses a target that moved on in the interim —
-including a relaunch that keeps the phase — before any call reaches the action
-API. The checked token also rides on the action request, and the API recomputes
-the same digest from its own authoritative read before writing — over a shared
-dependency-free package, so the two sides never drift — and refuses a target
-that moved on in the gap between the two reads (`409`, `stale-target`);
-idempotent replays answer before that check. The binding is a change detector,
+durable intent. The form also carries an opaque precondition whose generation is
+capability-negotiated against both services that can lag: the read model's
+`actionLineage` block names the request the confirmation binds, and the actions
+API's `GET /v1/capabilities` report says it understands the versioned token at
+all. The token is versioned (`v2:`) over the run's phase, restart count, head,
+phase-entry stamp, and the action's request lineage only when both answers are
+positive; when either is definitively not — an older read model that sends no
+lineage, or an actions API that answers the probe with a lower precondition
+version or no capabilities route — the legacy attempt-only token applies,
+because a versioned token sent to an actions API that predates it is refused
+as a precondition mismatch no reload recovers. An inconclusive probe (a
+transport error, a 429 or 5xx, or a malformed report) is not cached and is
+not read as legacy: no confirmation form is offered while lineage is present
+and the version is unknown, so a legacy token cannot be minted against an API
+whose versioned support is unproven and stay submittable after it recovers;
+the next render retries the probe. The submit re-verifies the submitted
+token against its own fresh read, sends it verbatim, and refuses a
+target that moved on in the interim — including a relaunch that keeps
+the phase — before any call reaches the action
+API, while a double submit of the current request still reaches the action API
+and replays idempotently. The checked token also rides on the action request,
+and the API recomputes the same digest from its own authoritative read before
+writing — over a shared dependency-free package, so the two sides never drift —
+and refuses a target that moved on in the gap between the two reads or a
+delayed duplicate of a superseded request (`409`, `stale-target`); idempotent
+replays answer before that check. The binding is a change detector,
 not an eligibility judgment: the console still never pre-rejects on its local
 phase view, and the API's own guards remain the sole authority. The retry offer
 additionally follows the durable retry record — a run whose posture says it
@@ -4983,12 +5045,29 @@ authorizes the target namespace against the ownership boundary and refuses a
 namespace outside it; it reads the run through the direct (uncached) API reader
 and refuses an out-of-scope phase authoritatively (retry only for `Failed` or
 `NeedsHuman`, with `BlockedExternal` refused as `automatic-recovery-channel`;
-soft-stop only for `Running`). It also binds the confirmed target: when a
-request carries a `precondition` — the digest of the run's phase, restart
-count, head, and phase-entry stamp the caller confirmed against — the server
-recomputes it from this authoritative read and refuses a target that moved on
-in the interim (`409`, `stale-target`), after idempotent replays answer first;
-an absent precondition is the legacy wire. It reports the controller-owned record as observed,
+soft-stop only for `Running`). It also binds the confirmed target: the read model projects an opaque
+`actionLineage` digest for retry and soft-stop, and a caller that sends the
+versioned `v2:` precondition token binds the run's phase, restart count, head,
+and phase-entry stamp to that lineage. The server recomputes the token from its
+authoritative read and refuses a target that moved on in the interim or a
+delayed duplicate of a superseded request (`409`, `stale-target`), after
+idempotent replays of the current request answer first. Every acceptance writes
+the live action annotation and the matching last-accepted annotation
+(`courier.misospace.dev/last-retry-request` or
+`courier.misospace.dev/last-control-request`) in one optimistic patch, so the
+lineage identity the recomputation reads survives a withdrawal that lands
+before the controller observes the request; the API still writes no status, and
+the controller stays the sole writer of status records. A caller that sends the
+legacy attempt-only token, or no precondition, keeps the previous behavior, so
+the wire change is versioned and capability-negotiated rather than a silent
+semantic change. The negotiation is explicit at the boundary too: the server
+serves `GET /v1/capabilities` behind the same bearer token — an authenticated,
+static report naming the precondition wire generation it understands
+(`preconditionVersion`, `2` for the lineage-bound token) — and a frontend
+probes it before it mints a versioned token, so a console paired with an older
+server that lacks the route or answers a lower version stays on the legacy wire
+instead of carrying a token that server refuses as a precondition mismatch. The
+report reads no run and touches no cluster. It reports the controller-owned record as observed,
 projected on an allowlist that omits the source attempt identity — the same
 redaction as the read model — and never claims the retry requeued or the stop
 completed. Bearer-header-only authentication means no ambient cookie credential,

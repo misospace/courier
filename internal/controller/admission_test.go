@@ -392,6 +392,14 @@ func (w fakeStatusWriter) applyPatch(ctx context.Context, name types.NamespacedN
 			Conditions                      []metav1.Condition                       `json:"conditions,omitempty"`
 			PublicationPolicy               *courierv1alpha1.PublicationPolicy       `json:"publicationPolicy,omitempty"`
 			RetryRequest                    *courierv1alpha1.RetryRequest            `json:"retryRequest"`
+			LastRetryRequestID              string                                   `json:"lastRetryRequestId,omitempty"`
+			LastRetryRequestAt              string                                   `json:"lastRetryRequestAt,omitempty"`
+			LastRetryRequestSequence        string                                   `json:"lastRetryRequestSequence,omitempty"`
+			LastRetryRequestWithdrawn       *bool                                    `json:"lastRetryRequestWithdrawn,omitempty"`
+			LastControlRequestID            string                                   `json:"lastControlRequestId,omitempty"`
+			LastControlRequestAt            string                                   `json:"lastControlRequestAt,omitempty"`
+			LastControlRequestSequence      string                                   `json:"lastControlRequestSequence,omitempty"`
+			LastControlRequestWithdrawn     *bool                                    `json:"lastControlRequestWithdrawn,omitempty"`
 			WorkspaceSafety                 *courierv1alpha1.WorkspaceSafetyEvidence `json:"workspaceSafety,omitempty"`
 			NativeResult                    *courierv1alpha1.NativeResult            `json:"nativeResult,omitempty"`
 			// Raw messages: a merge patch clears these records with an
@@ -508,6 +516,30 @@ func (w fakeStatusWriter) applyPatch(ctx context.Context, name types.NamespacedN
 	// set on a Requeued record, which is never replaced.
 	if document.Status.RetryRequest != nil {
 		run.Status.RetryRequest = document.Status.RetryRequest
+	}
+	if document.Status.LastRetryRequestID != "" {
+		run.Status.LastRetryRequestID = document.Status.LastRetryRequestID
+	}
+	if document.Status.LastRetryRequestAt != "" {
+		run.Status.LastRetryRequestAt = document.Status.LastRetryRequestAt
+	}
+	if document.Status.LastRetryRequestSequence != "" {
+		run.Status.LastRetryRequestSequence = document.Status.LastRetryRequestSequence
+	}
+	if document.Status.LastRetryRequestWithdrawn != nil {
+		run.Status.LastRetryRequestWithdrawn = *document.Status.LastRetryRequestWithdrawn
+	}
+	if document.Status.LastControlRequestID != "" {
+		run.Status.LastControlRequestID = document.Status.LastControlRequestID
+	}
+	if document.Status.LastControlRequestAt != "" {
+		run.Status.LastControlRequestAt = document.Status.LastControlRequestAt
+	}
+	if document.Status.LastControlRequestSequence != "" {
+		run.Status.LastControlRequestSequence = document.Status.LastControlRequestSequence
+	}
+	if document.Status.LastControlRequestWithdrawn != nil {
+		run.Status.LastControlRequestWithdrawn = *document.Status.LastControlRequestWithdrawn
 	}
 	if document.Status.CIRepair != nil {
 		if string(document.Status.CIRepair) == "null" {

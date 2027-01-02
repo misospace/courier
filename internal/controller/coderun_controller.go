@@ -30,6 +30,7 @@ import (
 	"github.com/misospace/courier/internal/forge"
 	couriergit "github.com/misospace/courier/internal/git"
 	courierlog "github.com/misospace/courier/internal/log"
+	"github.com/misospace/courier/internal/precondition"
 	"github.com/misospace/courier/internal/skills"
 	"github.com/misospace/courier/internal/source"
 	"github.com/misospace/courier/internal/status"
@@ -2083,6 +2084,23 @@ func (r *CoderRunReconciler) syncSoftStop(ctx context.Context, run *courierv1alp
 	if id == "" {
 		if run.Status.ControlRequest == nil && run.Status.ControlRequestAck == nil &&
 			apimeta.FindStatusCondition(run.Status.Conditions, courierv1alpha1.ConditionSoftStopObserved) == nil {
+			// No stamped request to clear, but a lineage-only observation
+			// may still stand: advance its occurrence the same way, so a
+			// re-add of the same ID does not resurrect the pre-withdrawal
+			// lineage. The withdrawn flag makes the advance once-only.
+			if run.Status.LastControlRequestID != "" && !run.Status.LastControlRequestWithdrawn {
+				accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastControlRequestAnnotation])
+				retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastControlRequestAt)
+				if precondition.NewerRequestIDSequenced(accepted, run.Status.LastControlRequestID, acceptedSeq, run.Status.LastControlRequestSequence, acceptedAt, retainedAt, acceptedStamped, retainedStamped) == run.Status.LastControlRequestID {
+					if beforeRV, err := strconv.ParseUint(run.ResourceVersion, 10, 64); err == nil && beforeRV > 0 {
+						before := run.DeepCopy()
+						run.Status.LastControlRequestAt = precondition.EncodeStamp(r.clock())
+						run.Status.LastControlRequestSequence = before.ResourceVersion
+						run.Status.LastControlRequestWithdrawn = true
+						return r.patchStatusObserved(ctx, before, run)
+					}
+				}
+			}
 			return nil
 		}
 		before := run.DeepCopy()
@@ -2092,19 +2110,72 @@ func (r *CoderRunReconciler) syncSoftStop(ctx context.Context, run *courierv1alp
 		run.Status.ControlRequest = nil
 		run.Status.ControlRequestAck = nil
 		clearSoftStopCondition(run)
-		return r.patchStatus(ctx, before, run)
+		// Advance the retained occurrence across the withdrawal when the
+		// retained memory still names the resolved request: a re-add of the
+		// same ID then stamps fresh on a generation a confirmation prepared
+		// before the withdrawal cannot match. Only a retained memory that
+		// currently wins against the last-accepted memory advances, so a
+		// newer accepted ID is never overtaken by the withdrawn one.
+		if run.Status.LastControlRequestID != "" && !run.Status.LastControlRequestWithdrawn {
+			accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastControlRequestAnnotation])
+			retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastControlRequestAt)
+			if precondition.NewerRequestIDSequenced(accepted, run.Status.LastControlRequestID, acceptedSeq, run.Status.LastControlRequestSequence, acceptedAt, retainedAt, acceptedStamped, retainedStamped) == run.Status.LastControlRequestID {
+				if beforeRV, err := strconv.ParseUint(before.ResourceVersion, 10, 64); err == nil && beforeRV > 0 {
+					run.Status.LastControlRequestAt = precondition.EncodeStamp(r.clock())
+					run.Status.LastControlRequestSequence = before.ResourceVersion
+					run.Status.LastControlRequestWithdrawn = true
+				}
+			}
+		}
+		return r.patchStatusObserved(ctx, before, run)
 	}
+	before := run.DeepCopy()
+	// Persist the lineage for accepted annotation changes independently of
+	// controller stamping: record the annotation value as the last-seen
+	// request ID even when there is no live coordinator to stamp a record
+	// for, and even when the value is disarmed. This keeps the action
+	// lineage from reverting to an older value (or the no-request digest)
+	// across a withdrawal that lands before the controller stamps. The
+	// stamp refreshes on every observation that supersedes the API's
+	// last-accepted memory, even when the retained ID already names the
+	// live value, for the same reason as the retry path: observing the
+	// same ID after an acceptance of a different ID proves the live value
+	// is newer than that acceptance.
+	accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastControlRequestAnnotation])
+	retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastControlRequestAt)
+	if run.Status.LastControlRequestID != id ||
+		observationSupersedesAccepted(id, accepted, acceptedAt, acceptedStamped, retainedAt, retainedStamped, acceptedSeq, run.Status.LastControlRequestSequence) {
+		run.Status.LastControlRequestID = id
+		run.Status.LastControlRequestAt = precondition.EncodeStamp(r.clock())
+		run.Status.LastControlRequestSequence = before.ResourceVersion
+		run.Status.LastControlRequestWithdrawn = false
+	} else if run.Status.LastControlRequestWithdrawn {
+		run.Status.LastControlRequestWithdrawn = false
+	}
+	// The patches below that carry the lineage observation are fenced to the
+	// resource version that supplied the annotation, as in syncRetry: a
+	// concurrent acceptance between the read and the patch rejects them and
+	// the error requeues for a fresh read.
+	lineageChanged := before.Status.LastControlRequestID != run.Status.LastControlRequestID ||
+		before.Status.LastControlRequestAt != run.Status.LastControlRequestAt ||
+		before.Status.LastControlRequestSequence != run.Status.LastControlRequestSequence ||
+		before.Status.LastControlRequestWithdrawn != run.Status.LastControlRequestWithdrawn
 	if softStopDisarmed(run, id) {
+		if lineageChanged {
+			return r.patchStatusObserved(ctx, before, run)
+		}
 		return nil
 	}
 	pod := coordinatorPodOf(pods, run)
 	if pod == nil {
 		// A request is fenced to one control incarnation; with no live
 		// coordinator there is nothing to address it to, so it is not
-		// stamped.
+		// stamped. The lineage is still persisted above.
+		if lineageChanged {
+			return r.patchStatusObserved(ctx, before, run)
+		}
 		return nil
 	}
-	before := run.DeepCopy()
 	// A new value stamps a fresh request and clears any prior
 	// unacknowledged-observation.
 	run.Status.ControlRequest = &courierv1alpha1.ControlRequest{
@@ -2114,7 +2185,7 @@ func (r *CoderRunReconciler) syncSoftStop(ctx context.Context, run *courierv1alp
 		RequestedAt:  metav1.NewTime(r.clock()),
 	}
 	clearSoftStopCondition(run)
-	return r.patchStatus(ctx, before, run)
+	return r.patchStatusObserved(ctx, before, run)
 }
 
 // clearSoftStopCondition removes the SoftStopObserved condition from a run.
@@ -3464,15 +3535,18 @@ func (r *CoderRunReconciler) patchStatusFenced(ctx context.Context, before, afte
 	return r.applyStatusPatch(ctx, before, after, flavorFencedUID)
 }
 
-// patchStatusObserved is the relaunch charge write: it applies the same
-// status diff only while the run is still the observed incarnation and its
-// resource version has not moved on. The actions API records the soft-stop
-// annotation under optimistic concurrency, so a write that committed between
-// the reconcile's read and this charge fails the resource-version test and
-// the charge is not committed: the run stays Running with its coordinator
-// lost, and the next reconcile retries the relaunch from a fresh read that
-// sees the annotation and disarms it. An unfenced merge patch would commit
-// beside that write and hand the replacement its predecessor's request.
+// patchStatusObserved is the fenced write: it applies the same status diff
+// only while the run is still the observed incarnation and its resource
+// version has not moved on since the read that supplied the write. Any
+// writer that touched the run in between — the actions API recording an
+// annotation under optimistic concurrency, a harness status write, an
+// earlier patch of this very reconcile — fails the resource-version test
+// and the write is not committed; the error requeues for a fresh read.
+// The relaunch charge needs the fence so a soft-stop accepted between the
+// read and the charge is not committed beside it: an unfenced patch would
+// hand the replacement its predecessor's request. The lineage observations
+// need it so a stamp is never written from a read a concurrent acceptance
+// has moved past.
 func (r *CoderRunReconciler) patchStatusObserved(ctx context.Context, before, after *courierv1alpha1.CoderRun) error {
 	return r.applyStatusPatch(ctx, before, after, flavorObservedUIDRV)
 }
@@ -3697,6 +3771,25 @@ func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after
 	if !reflect.DeepEqual(before.Status.RetryRequest, after.Status.RetryRequest) {
 		fields.RetryRequest = after.Status.RetryRequest
 	}
+	// LastRetryRequestID is the withdrawal-resistant memory of the newest
+	// observed retry request: emitted when the observed value changes to a
+	// non-empty one and never cleared, so a withdrawal cannot revert the
+	// action lineage to an older durable record. Its stamp rides with it,
+	// ordering the memory against the action API's last-accepted
+	// annotation.
+	if before.Status.LastRetryRequestID != after.Status.LastRetryRequestID && after.Status.LastRetryRequestID != "" {
+		fields.LastRetryRequestID = after.Status.LastRetryRequestID
+		fields.LastRetryRequestAt = after.Status.LastRetryRequestAt
+		fields.LastRetryRequestSequence = after.Status.LastRetryRequestSequence
+	} else if (before.Status.LastRetryRequestAt != after.Status.LastRetryRequestAt ||
+		before.Status.LastRetryRequestSequence != after.Status.LastRetryRequestSequence) && after.Status.LastRetryRequestID != "" {
+		fields.LastRetryRequestAt = after.Status.LastRetryRequestAt
+		fields.LastRetryRequestSequence = after.Status.LastRetryRequestSequence
+	}
+	if before.Status.LastRetryRequestWithdrawn != after.Status.LastRetryRequestWithdrawn {
+		withdrawn := after.Status.LastRetryRequestWithdrawn
+		fields.LastRetryRequestWithdrawn = &withdrawn
+	}
 	// ControlRequest is replaceable, not set-once: a changed value replaces
 	// the record and a cleared record emits an explicit null, because a merge
 	// patch leaves an omitted nested object untouched.
@@ -3720,6 +3813,25 @@ func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after
 				return err
 			}
 		}
+	}
+	// LastControlRequestID is the withdrawal-resistant memory of the newest
+	// observed soft-stop request: emitted when the observed value changes to a
+	// non-empty one and never cleared, so a withdrawal cannot revert the
+	// action lineage to the no-request digest. Its stamp rides with it,
+	// ordering the memory against the action API's last-accepted
+	// annotation.
+	if before.Status.LastControlRequestID != after.Status.LastControlRequestID && after.Status.LastControlRequestID != "" {
+		fields.LastControlRequestID = after.Status.LastControlRequestID
+		fields.LastControlRequestAt = after.Status.LastControlRequestAt
+		fields.LastControlRequestSequence = after.Status.LastControlRequestSequence
+	} else if (before.Status.LastControlRequestAt != after.Status.LastControlRequestAt ||
+		before.Status.LastControlRequestSequence != after.Status.LastControlRequestSequence) && after.Status.LastControlRequestID != "" {
+		fields.LastControlRequestAt = after.Status.LastControlRequestAt
+		fields.LastControlRequestSequence = after.Status.LastControlRequestSequence
+	}
+	if before.Status.LastControlRequestWithdrawn != after.Status.LastControlRequestWithdrawn {
+		withdrawn := after.Status.LastControlRequestWithdrawn
+		fields.LastControlRequestWithdrawn = &withdrawn
 	}
 	if !reflect.DeepEqual(before.Status.Conditions, after.Status.Conditions) {
 		if err := fields.SetConditions(after.Status.Conditions); err != nil {

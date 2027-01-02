@@ -1,14 +1,21 @@
 package console
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/operatorapi"
+	"github.com/misospace/courier/internal/precondition"
 	"github.com/misospace/courier/internal/readapi"
 )
 
@@ -164,6 +171,228 @@ func TestNewHTTPActionsClientRejectsBadURL(t *testing.T) {
 	}
 }
 
+// TestActionsClientCapabilitiesProbe pins the lazy capabilities probe: the
+// client GETs the report with the actions bearer, decodes the declared
+// precondition version, and caches the definitive answer, so repeated calls
+// probe once.
+func TestActionsClientCapabilitiesProbe(t *testing.T) {
+	var mu sync.Mutex
+	var probes int
+	var sawPath, sawAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		sawPath, sawAuth = r.URL.Path, r.Header.Get("Authorization")
+		probes++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"preconditionVersion":`+strconv.Itoa(precondition.PreconditionVersion)+`}`)
+	}))
+	defer srv.Close()
+	client, err := newHTTPActionsClient(srv.URL, []byte("actions-bearer"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if got, known := client.preconditionVersion(context.Background()); got != precondition.PreconditionVersion || !known {
+			t.Fatalf("call %d: preconditionVersion = %d, known=%v, want %d, true", i, got, known, precondition.PreconditionVersion)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if probes != 1 {
+		t.Fatalf("probe count = %d, want 1: the definitive answer must be cached", probes)
+	}
+	if sawPath != actionCapabilitiesPath {
+		t.Errorf("probe path = %q, want %q", sawPath, actionCapabilitiesPath)
+	}
+	if sawAuth != "Bearer actions-bearer" {
+		t.Errorf("probe auth = %q, want the actions bearer", sawAuth)
+	}
+}
+
+// TestActionsClientCapabilitiesProbeDefinitiveFailures pins that a definitive
+// server answer — the route is absent, the credential is refused, or the
+// report parses (even at a lower generation) — reports its version as known
+// and is cached, so repeated calls do not re-probe.
+func TestActionsClientCapabilitiesProbeDefinitiveFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"pre-negotiation-404", http.StatusNotFound, `{"error":"404 page not found"}`},
+		{"unauthorized", http.StatusUnauthorized, `{"error":"unauthorized"}`},
+		{"forbidden", http.StatusForbidden, `{"error":"forbidden"}`},
+		{"absent-field", http.StatusOK, `{}`},
+		{"legacy-version", http.StatusOK, `{"preconditionVersion":1}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var probes int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				probes++
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			client, err := newHTTPActionsClient(srv.URL, []byte("actions-bearer"), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 0
+			if tc.name == "legacy-version" {
+				want = 1
+			}
+			for i := 0; i < 3; i++ {
+				if got, known := client.preconditionVersion(context.Background()); got != want || !known {
+					t.Fatalf("call %d: preconditionVersion = %d, known=%v, want %d, true", i, got, known, want)
+				}
+			}
+			if probes != 1 {
+				t.Fatalf("probe count = %d, want 1: a definitive answer must be cached", probes)
+			}
+		})
+	}
+}
+
+// TestActionsClientCapabilitiesLegacyAnswerExpires pins that a definitive
+// below-version answer is cached only briefly: an API upgraded under a
+// running console must be re-probed so it earns its versioned token,
+// instead of staying pinned to the legacy wire by the first probe.
+func TestActionsClientCapabilitiesLegacyAnswerExpires(t *testing.T) {
+	var mu sync.Mutex
+	var probes int
+	upgraded := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		probes++
+		up := upgraded
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if up {
+			_, _ = io.WriteString(w, `{"preconditionVersion":`+strconv.Itoa(precondition.PreconditionVersion)+`}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"preconditionVersion":1}`)
+	}))
+	defer srv.Close()
+	client, err := newHTTPActionsClient(srv.URL, []byte("actions-bearer"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	client.now = func() time.Time { return now }
+	if got, known := client.preconditionVersion(context.Background()); got != 1 || !known {
+		t.Fatalf("legacy probe: preconditionVersion = %d, known=%v, want 1, true", got, known)
+	}
+	if got, known := client.preconditionVersion(context.Background()); got != 1 || !known {
+		t.Fatalf("cached legacy probe: preconditionVersion = %d, known=%v, want 1, true", got, known)
+	}
+	mu.Lock()
+	if probes != 1 {
+		t.Fatalf("probe count = %d, want 1 before expiry", probes)
+	}
+	upgraded = true
+	mu.Unlock()
+	now = now.Add(legacyCapabilitiesTTL + time.Second)
+	if got, known := client.preconditionVersion(context.Background()); got != precondition.PreconditionVersion || !known {
+		t.Fatalf("after expiry and upgrade: preconditionVersion = %d, known=%v, want %d, true", got, known, precondition.PreconditionVersion)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if probes != 2 {
+		t.Fatalf("probe count = %d, want 2: the expired legacy answer must be re-probed", probes)
+	}
+}
+
+// TestActionsClientCapabilitiesProbeUnreachableIsRetried pins that a
+// connection refusal is unknown, not definitive legacy: the probe is not
+// cached, and a server that comes up on the same address is earned its
+// versioned token on the next call.
+func TestActionsClientCapabilitiesProbeUnreachableIsRetried(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close() // nothing listens: connection refused
+	client, err := newHTTPActionsClient("http://"+addr, []byte("actions-bearer"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, known := client.preconditionVersion(context.Background()); got != 0 || known {
+		t.Fatalf("unreachable: preconditionVersion = %d, known=%v, want 0, false", got, known)
+	}
+	ln2, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln2.Close()
+	go func() {
+		_ = http.Serve(ln2, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"preconditionVersion":`+strconv.Itoa(precondition.PreconditionVersion)+`}`)
+		}))
+	}()
+	if got, known := client.preconditionVersion(context.Background()); got != precondition.PreconditionVersion || !known {
+		t.Fatalf("recovered: preconditionVersion = %d, known=%v, want %d, true", got, known, precondition.PreconditionVersion)
+	}
+}
+
+// TestActionsClientCapabilitiesProbeRetriesTransient pins that an
+// inconclusive failure — 429, 5xx, or a malformed or empty report — is not
+// cached as evidence of a legacy server: the next call retries the probe,
+// and a recovered API earns its versioned token.
+func TestActionsClientCapabilitiesProbeRetriesTransient(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"rate-limited", http.StatusTooManyRequests, `{"error":"rate limited"}`},
+		{"server-error", http.StatusInternalServerError, `{"error":"boom"}`},
+		{"service-unavailable", http.StatusServiceUnavailable, `{"error":"busy"}`},
+		{"bad-gateway", http.StatusBadGateway, `{"error":"bad gateway"}`},
+		{"malformed-report", http.StatusOK, `not json`},
+		{"empty-body", http.StatusOK, ``},
+		{"null-body", http.StatusOK, `null`},
+		{"null-version", http.StatusOK, `{"preconditionVersion":null}`},
+		{"string-version", http.StatusOK, `{"preconditionVersion":"2"}`},
+		{"redirect", http.StatusFound, `{"error":"moved"}`},
+		{"other-2xx", http.StatusCreated, `{"preconditionVersion":` + strconv.Itoa(precondition.PreconditionVersion) + `}`},
+		{"bad-request", http.StatusBadRequest, `{"error":"bad request"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var probes int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				probes++
+				if probes == 1 {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, tc.body)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"preconditionVersion":`+strconv.Itoa(precondition.PreconditionVersion)+`}`)
+			}))
+			defer srv.Close()
+			client, err := newHTTPActionsClient(srv.URL, []byte("actions-bearer"), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, known := client.preconditionVersion(context.Background()); got != 0 || known {
+				t.Fatalf("first call: preconditionVersion = %d, known=%v, want 0, false (inconclusive failure)", got, known)
+			}
+			if got, known := client.preconditionVersion(context.Background()); got != precondition.PreconditionVersion || !known {
+				t.Fatalf("second call: preconditionVersion = %d, known=%v, want %d, true (recovered)", got, known, precondition.PreconditionVersion)
+			}
+			if probes != 2 {
+				t.Fatalf("probe count = %d, want 2: a transient failure must be retried", probes)
+			}
+		})
+	}
+}
+
 // TestActionsWireContractPinsOperatorAPI pins the console's action wire shapes
 // to the operator action API's exported types. The console never links that
 // package in production, so these constants and JSON tags are the contract; a
@@ -177,6 +406,11 @@ func TestActionsWireContractPinsOperatorAPI(t *testing.T) {
 	}
 	if got, want := actionRetryPathPrefix+"r1"+actionSoftStopPathSuffix, strings.ReplaceAll(operatorapi.PathSoftStop, "{name}", "r1"); got != want {
 		t.Errorf("soft-stop path = %q, want %q", got, want)
+	}
+	// The capabilities report route the console probes before it mints a
+	// versioned token must equal the operator action API's declared route.
+	if actionCapabilitiesPath != operatorapi.PathCapabilities {
+		t.Errorf("capabilities path = %q, want %q", actionCapabilitiesPath, operatorapi.PathCapabilities)
 	}
 
 	// Result vocabulary: the operator action API's exported ActionResult must

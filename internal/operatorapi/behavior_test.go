@@ -86,6 +86,63 @@ func TestHealthzUnauthenticated(t *testing.T) {
 	}
 }
 
+// --- capabilities -----------------------------------------------------------
+
+// TestCapabilitiesReportsPreconditionVersion pins the capability report a
+// frontend probes before it mints a versioned precondition token: an
+// authenticated GET answers with the precondition wire generation this server
+// understands.
+func TestCapabilitiesReportsPreconditionVersion(t *testing.T) {
+	srv, _, _ := newTestServer(t, nil, serverOpts{})
+	req := httptest.NewRequest(http.MethodGet, "/v1/capabilities", nil)
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	var got Capabilities
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode capabilities %q: %v", rec.Body.String(), err)
+	}
+	if got.PreconditionVersion != precondition.PreconditionVersion {
+		t.Fatalf("preconditionVersion = %d, want %d", got.PreconditionVersion, precondition.PreconditionVersion)
+	}
+}
+
+// TestCapabilitiesRequiresAuth pins that the report answers to the same bearer
+// token as the action routes: an unauthenticated caller learns nothing about
+// the API's precondition generation.
+func TestCapabilitiesRequiresAuth(t *testing.T) {
+	srv, _, _ := newTestServer(t, nil, serverOpts{})
+	for _, tc := range []struct{ name, token string }{{"missing", ""}, {"wrong", "nope"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/v1/capabilities", nil)
+			if tc.token != "" {
+				req.Header.Set("Authorization", "Bearer "+tc.token)
+			}
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", rec.Code)
+			}
+		})
+	}
+}
+
+// TestCapabilitiesRejectsWrongMethod pins the report to GET: a POST is a
+// method refusal, never an action.
+func TestCapabilitiesRejectsWrongMethod(t *testing.T) {
+	srv, _, _ := newTestServer(t, nil, serverOpts{})
+	req := httptest.NewRequest(http.MethodPost, "/v1/capabilities", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("status = %d, want 405", rec.Code)
+	}
+}
+
 func TestWrongMethod(t *testing.T) {
 	srv, _, _ := newTestServer(t, nil, serverOpts{})
 	req := httptest.NewRequest(http.MethodGet, "/v1/runs/r1/retry", nil)
@@ -381,6 +438,33 @@ func preconditionOf(t *testing.T, run *courierv1alpha1.CoderRun) string {
 	return attemptPrecondition(run)
 }
 
+// lineagePreconditionOf mints the versioned precondition for a run's attempt
+// state bound to a lineage, so a test can submit exactly the token a caller who
+// confirmed that lineage would carry.
+func lineagePreconditionOf(run *courierv1alpha1.CoderRun, action, lineage string) string {
+	return precondition.LineageToken(string(run.Status.Phase), run.Status.Restarts, run.Status.HeadSHA, phaseEntryStamp(run), lineage)
+}
+
+// staleLineagePrecondition mints the versioned precondition a confirmation
+// prepared before any request existed carries: the run's attempt state bound
+// to the lineage of "no request".
+func staleLineagePrecondition(run *courierv1alpha1.CoderRun, action string) string {
+	return lineagePreconditionOf(run, action, precondition.Lineage(action, ""))
+}
+
+// generationBoundLineage returns the lineage for id as the action API now
+// computes it: generation-bound by the stored last-accepted sequence when
+// that annotation names the same id with a sequence, ID-only otherwise.
+func generationBoundLineage(t *testing.T, c ctrlclient.Client, lastKey, action, id string) string {
+	t.Helper()
+	if v, ok := annotationOf(t, c, "team-a", "r1", lastKey); ok {
+		if acceptedID, _, _, seq, present := precondition.DecodeAcceptedRequestSequence(v); present && acceptedID == id {
+			return precondition.LineageWithGeneration(action, id, seq)
+		}
+	}
+	return precondition.Lineage(action, id)
+}
+
 // TestSoftStopPreconditionMismatchRefused pins the relaunch race the console
 // cannot see on its own: the coordinator relaunched between the console's read
 // and this read, so the run is Running again — the phase gate passes — but its
@@ -498,6 +582,1180 @@ func TestAttemptPreconditionMatchesReadProjection(t *testing.T) {
 	if apiSide != consoleSide {
 		t.Fatalf("API digest %q != console digest %q (phase=%q restarts=%d head=%q entered=%q)",
 			apiSide, consoleSide, decoded.Phase, decoded.Restarts, decoded.HeadSHA, decoded.PhaseEnteredAt)
+	}
+}
+
+// --- lineage-bound precondition ----------------------------------------------
+
+// TestCurrentLineagePreconditionAccepted pins the ordinary flow: a
+// confirmation minted against the run's current request lineage is recorded as
+// usual. The lineage-bound token must accept the request it was minted for —
+// the current request's lineage is what a confirmation prepared against the
+// live run carries.
+func TestCurrentLineagePreconditionAccepted(t *testing.T) {
+	t.Run("soft-stop", func(t *testing.T) {
+		r := controlRun("team-a", "r1",
+			map[string]string{courierv1alpha1.SoftStopAnnotation: "ss-a"},
+			&courierv1alpha1.ControlRequest{ID: "ss-a", Kind: courierv1alpha1.ControlRequestSoftStop})
+		srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+		current := lineagePreconditionOf(r, actionSoftStop, precondition.Lineage(actionSoftStop, "ss-a"))
+		resp := post(t, srv, "/v1/runs/r1/soft-stop",
+			`{"requestId":"ss-b","precondition":"`+current+`"}`, testToken, "")
+		if resp.Code != http.StatusAccepted {
+			t.Fatalf("status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+		}
+		if got := bodyResult(t, resp); got.Result != resultSuperseding {
+			t.Fatalf("result = %q, want superseding", got.Result)
+		}
+		if v, _ := annotationOf(t, c, "team-a", "r1", courierv1alpha1.SoftStopAnnotation); v != "ss-b" {
+			t.Fatalf("annotation = %q, want ss-b", v)
+		}
+	})
+
+	t.Run("retry", func(t *testing.T) {
+		r := retryRun("team-a", "r1", courierv1alpha1.PhaseFailed,
+			map[string]string{courierv1alpha1.RetryAnnotation: "req-a"},
+			&courierv1alpha1.RetryRequest{ID: "req-a", State: courierv1alpha1.RetryRequestStateRequested})
+		srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+		current := lineagePreconditionOf(r, actionRetry, precondition.Lineage(actionRetry, "req-a"))
+		resp := post(t, srv, "/v1/runs/r1/retry",
+			`{"requestId":"req-b","precondition":"`+current+`"}`, testToken, "")
+		if resp.Code != http.StatusAccepted {
+			t.Fatalf("status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+		}
+		if got := bodyResult(t, resp); got.Result != resultSuperseding {
+			t.Fatalf("result = %q, want superseding", got.Result)
+		}
+		if v, _ := annotationOf(t, c, "team-a", "r1", courierv1alpha1.RetryAnnotation); v != "req-b" {
+			t.Fatalf("annotation = %q, want req-b", v)
+		}
+	})
+}
+
+// TestLineagePreconditionStillBindsAttemptState pins that the versioned token
+// binds the attempt state too: a confirmation whose attempt state moved on is
+// refused even when its lineage is current.
+func TestLineagePreconditionStillBindsAttemptState(t *testing.T) {
+	r := controlRun("team-a", "r1", map[string]string{courierv1alpha1.SoftStopAnnotation: "ss-a"}, nil)
+	r.Status.Restarts = 2
+	srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	confirmed := r.DeepCopy()
+	confirmed.Status.Restarts = 1
+	stale := lineagePreconditionOf(confirmed, actionSoftStop, precondition.Lineage(actionSoftStop, "ss-a"))
+	resp := post(t, srv, "/v1/runs/r1/soft-stop",
+		`{"requestId":"ss-b","precondition":"`+stale+`"}`, testToken, "")
+	if resp.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409 (body %s)", resp.Code, resp.Body.String())
+	}
+	if got := bodyResult(t, resp); got.Reason != reasonStaleTarget {
+		t.Fatalf("reason = %q, want stale-target", got.Reason)
+	}
+	if _, ok := annotationOf(t, c, "team-a", "r1", courierv1alpha1.SoftStopAnnotation); !ok {
+		t.Fatal("a refused request wrote an annotation")
+	}
+}
+
+// TestSoftStopDelayedDuplicateOfSupersededRequestRefused pins the case the
+// attempt-state-only precondition cannot catch: the newer request B is
+// current, and a delayed duplicate of the superseded request A arrives
+// carrying the confirmation A was minted with. The attempt state never moved,
+// so the legacy check would accept it and re-arm the annotation with the older
+// id; the lineage-bound token refuses it before any write and leaves B intact.
+func TestSoftStopDelayedDuplicateOfSupersededRequestRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		run            *courierv1alpha1.CoderRun
+		wantAnnotation string
+	}{
+		{
+			name: "projected record",
+			run: controlRun("team-a", "r1",
+				map[string]string{courierv1alpha1.SoftStopAnnotation: "ss-b"},
+				&courierv1alpha1.ControlRequest{ID: "ss-b", Kind: courierv1alpha1.ControlRequestSoftStop}),
+			wantAnnotation: "ss-b",
+		},
+		{
+			name:           "unprojected request",
+			run:            controlRun("team-a", "r1", map[string]string{courierv1alpha1.SoftStopAnnotation: "ss-b"}, nil),
+			wantAnnotation: "ss-b",
+		},
+		{
+			name: "annotation cleared, record left",
+			run: controlRun("team-a", "r1", nil,
+				&courierv1alpha1.ControlRequest{ID: "ss-b", Kind: courierv1alpha1.ControlRequestSoftStop}),
+			wantAnnotation: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _, c := newTestServer(t, []ctrlclient.Object{tc.run}, serverOpts{defNS: "team-a"})
+			stale := staleLineagePrecondition(tc.run, actionSoftStop)
+			resp := post(t, srv, "/v1/runs/r1/soft-stop",
+				`{"requestId":"ss-a","precondition":"`+stale+`"}`, testToken, "")
+			if resp.Code != http.StatusConflict {
+				t.Fatalf("status = %d, want 409 (body %s)", resp.Code, resp.Body.String())
+			}
+			if got := bodyResult(t, resp); got.Result != resultRefused || got.Reason != reasonStaleTarget {
+				t.Fatalf("result = %q/%q, want refused/stale-target", got.Result, got.Reason)
+			}
+			if v, _ := annotationOf(t, c, "team-a", "r1", courierv1alpha1.SoftStopAnnotation); v != tc.wantAnnotation {
+				t.Fatalf("annotation = %q, want %q left intact", v, tc.wantAnnotation)
+			}
+		})
+	}
+}
+
+// stampSoftStopRequest simulates the controller stamping request id: the
+// fenced record and the retained last-stamped ID land on the run together.
+func stampSoftStopRequest(t *testing.T, c ctrlclient.Client, id string) {
+	t.Helper()
+	var got courierv1alpha1.CoderRun
+	if err := c.Get(context.Background(), ctrlclient.ObjectKey{Namespace: "team-a", Name: "r1"}, &got); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	got.Status.ControlRequest = &courierv1alpha1.ControlRequest{ID: id, Kind: courierv1alpha1.ControlRequestSoftStop}
+	got.Status.LastControlRequestID = id
+	if err := c.Update(context.Background(), &got); err != nil {
+		t.Fatalf("stamp soft-stop request: %v", err)
+	}
+}
+
+// withdrawSoftStop simulates the operator clearing the soft-stop annotation:
+// the controller's withdrawal clears the record, its acknowledgement, and the
+// observation, but retains the last stamped request ID.
+func withdrawSoftStop(t *testing.T, c ctrlclient.Client) {
+	t.Helper()
+	var got courierv1alpha1.CoderRun
+	if err := c.Get(context.Background(), ctrlclient.ObjectKey{Namespace: "team-a", Name: "r1"}, &got); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	delete(got.Annotations, courierv1alpha1.SoftStopAnnotation)
+	got.Status.ControlRequest = nil
+	got.Status.ControlRequestAck = nil
+	if err := c.Update(context.Background(), &got); err != nil {
+		t.Fatalf("withdraw soft-stop: %v", err)
+	}
+}
+
+// TestSoftStopDelayedDuplicateAfterWithdrawalRefused pins the case the
+// retained last-stamped request ID exists for: request A was confirmed against
+// the no-request lineage, superseded by B, and B withdrawn. The controller's
+// withdrawal clears the record, its acknowledgement, and the observation, but
+// LastControlRequestID remembers B, so the lineage never reverts to the
+// no-request digest and A's delayed duplicate — still carrying the token it
+// was confirmed with — is refused instead of re-arming.
+func TestSoftStopDelayedDuplicateAfterWithdrawalRefused(t *testing.T) {
+	r := controlRun("team-a", "r1", nil, nil)
+	srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+
+	// The operator confirms against the no-request lineage and submits A.
+	duplicate := staleLineagePrecondition(r, actionSoftStop)
+	resp := post(t, srv, "/v1/runs/r1/soft-stop",
+		`{"requestId":"ss-a","precondition":"`+duplicate+`"}`, testToken, "")
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("submit A: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+	}
+	if got := bodyResult(t, resp); got.Result != resultRequested {
+		t.Fatalf("submit A: result = %q, want requested", got.Result)
+	}
+
+	// The controller stamps A; the operator supersedes it with B.
+	stampSoftStopRequest(t, c, "ss-a")
+	current := lineagePreconditionOf(r, actionSoftStop, generationBoundLineage(t, c, courierv1alpha1.LastControlRequestAnnotation, actionSoftStop, "ss-a"))
+	resp = post(t, srv, "/v1/runs/r1/soft-stop",
+		`{"requestId":"ss-b","precondition":"`+current+`"}`, testToken, "")
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("supersede with B: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+	}
+	if got := bodyResult(t, resp); got.Result != resultSuperseding {
+		t.Fatalf("supersede with B: result = %q, want superseding", got.Result)
+	}
+
+	// The controller stamps B; the operator withdraws it: the annotation,
+	// record, and acknowledgement clear, but the last stamped ID remains.
+	stampSoftStopRequest(t, c, "ss-b")
+	withdrawSoftStop(t, c)
+
+	// A's delayed duplicate carries the confirmation prepared before any
+	// request existed. The lineage now names the retained B, so the duplicate
+	// is refused and nothing is re-armed.
+	resp = post(t, srv, "/v1/runs/r1/soft-stop",
+		`{"requestId":"ss-a","precondition":"`+duplicate+`"}`, testToken, "")
+	if resp.Code != http.StatusConflict {
+		t.Fatalf("delayed duplicate: status = %d, want 409 (body %s)", resp.Code, resp.Body.String())
+	}
+	if got := bodyResult(t, resp); got.Result != resultRefused || got.Reason != reasonStaleTarget {
+		t.Fatalf("delayed duplicate: result = %q/%q, want refused/stale-target", got.Result, got.Reason)
+	}
+	if v, ok := annotationOf(t, c, "team-a", "r1", courierv1alpha1.SoftStopAnnotation); ok {
+		t.Fatalf("delayed duplicate re-armed the annotation with %q", v)
+	}
+
+	// The retained ID still serves a fresh confirmation: a caller who reads
+	// the run after the withdrawal binds the retained lineage and is accepted.
+	refreshed := lineagePreconditionOf(r, actionSoftStop, generationBoundLineage(t, c, courierv1alpha1.LastControlRequestAnnotation, actionSoftStop, "ss-b"))
+	resp = post(t, srv, "/v1/runs/r1/soft-stop",
+		`{"requestId":"ss-c","precondition":"`+refreshed+`"}`, testToken, "")
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("fresh confirmation: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+	}
+	if v, _ := annotationOf(t, c, "team-a", "r1", courierv1alpha1.SoftStopAnnotation); v != "ss-c" {
+		t.Fatalf("annotation = %q, want ss-c", v)
+	}
+}
+
+// TestRetryDelayedDuplicateOfSupersededRequestRefused pins the same refusal for
+// retry, over a settled record of the newer request: a superseded request's
+// delayed duplicate must not replace the newer one either.
+func TestRetryDelayedDuplicateOfSupersededRequestRefused(t *testing.T) {
+	for _, state := range []courierv1alpha1.RetryRequestState{
+		courierv1alpha1.RetryRequestStateRefused,
+		courierv1alpha1.RetryRequestStateMoot,
+	} {
+		t.Run(string(state), func(t *testing.T) {
+			rec := &courierv1alpha1.RetryRequest{ID: "req-b", State: state}
+			r := retryRun("team-a", "r1", courierv1alpha1.PhaseFailed,
+				map[string]string{courierv1alpha1.RetryAnnotation: "req-b"}, rec)
+			srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+			stale := staleLineagePrecondition(r, actionRetry)
+			resp := post(t, srv, "/v1/runs/r1/retry",
+				`{"requestId":"req-a","precondition":"`+stale+`"}`, testToken, "")
+			if resp.Code != http.StatusConflict {
+				t.Fatalf("status = %d, want 409 (body %s)", resp.Code, resp.Body.String())
+			}
+			if got := bodyResult(t, resp); got.Result != resultRefused || got.Reason != reasonStaleTarget {
+				t.Fatalf("result = %q/%q, want refused/stale-target", got.Result, got.Reason)
+			}
+			if v, _ := annotationOf(t, c, "team-a", "r1", courierv1alpha1.RetryAnnotation); v != "req-b" {
+				t.Fatalf("annotation = %q, want the newer request req-b left intact", v)
+			}
+		})
+	}
+}
+
+// TestRetryDelayedDuplicateUnprojectedSupersededRequestRefused pins the retry
+// refusal while the newer request is not yet stamped by the controller: the
+// annotation alone names it, and the delayed duplicate still cannot replace
+// it.
+func TestRetryDelayedDuplicateUnprojectedSupersededRequestRefused(t *testing.T) {
+	r := retryRun("team-a", "r1", courierv1alpha1.PhaseFailed,
+		map[string]string{courierv1alpha1.RetryAnnotation: "req-b"}, nil)
+	srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	stale := staleLineagePrecondition(r, actionRetry)
+	resp := post(t, srv, "/v1/runs/r1/retry",
+		`{"requestId":"req-a","precondition":"`+stale+`"}`, testToken, "")
+	if resp.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409 (body %s)", resp.Code, resp.Body.String())
+	}
+	if got := bodyResult(t, resp); got.Reason != reasonStaleTarget {
+		t.Fatalf("reason = %q, want stale-target", got.Reason)
+	}
+	if v, _ := annotationOf(t, c, "team-a", "r1", courierv1alpha1.RetryAnnotation); v != "req-b" {
+		t.Fatalf("annotation = %q, want the newer request req-b left intact", v)
+	}
+}
+
+// TestSoftStopDelayedDuplicateWithStaleRecordRefused pins that the retained
+// last-observed request ID outranks a live record naming an older request:
+// B was observed (last-seen B) but the record still names A, and the
+// annotation is gone, so a duplicate of B answers already-requested from
+// the fallback memory instead of re-arming.
+func TestSoftStopDelayedDuplicateWithStaleRecordRefused(t *testing.T) {
+	r := controlRun("team-a", "r1", nil,
+		&courierv1alpha1.ControlRequest{ID: "ss-a", Kind: courierv1alpha1.ControlRequestSoftStop})
+	r.Status.LastControlRequestID = "ss-b"
+	srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+
+	aToken := lineagePreconditionOf(r, actionSoftStop, precondition.Lineage(actionSoftStop, "ss-a"))
+	resp := post(t, srv, "/v1/runs/r1/soft-stop",
+		`{"requestId":"ss-b","precondition":"`+aToken+`"}`, testToken, "")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("delayed duplicate: status = %d, want 200 (body %s)", resp.Code, resp.Body.String())
+	}
+	if got := bodyResult(t, resp); got.Result != resultAlreadyRequested {
+		t.Fatalf("delayed duplicate: result = %q, want already-requested", got.Result)
+	}
+	if v, ok := annotationOf(t, c, "team-a", "r1", courierv1alpha1.SoftStopAnnotation); ok {
+		t.Fatalf("delayed duplicate re-armed the annotation with %q", v)
+	}
+
+	refreshed := lineagePreconditionOf(r, actionSoftStop, precondition.Lineage(actionSoftStop, "ss-b"))
+	resp = post(t, srv, "/v1/runs/r1/soft-stop",
+		`{"requestId":"ss-c","precondition":"`+refreshed+`"}`, testToken, "")
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("fresh confirmation: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+	}
+	if v, _ := annotationOf(t, c, "team-a", "r1", courierv1alpha1.SoftStopAnnotation); v != "ss-c" {
+		t.Fatalf("annotation = %q, want ss-c", v)
+	}
+}
+
+// TestRetryDelayedDuplicateAfterWithdrawalRefused pins the retry analogue of
+// the soft-stop withdrawal case: A is recorded, B is accepted against A's
+// lineage, and B is withdrawn before the controller records it. The controller
+// still records B as the last observed request ID, so the lineage stays on B
+// and a delayed duplicate of B — still carrying the token it was confirmed
+// with, bound to A — answers already-requested instead of re-arming B.
+func TestRetryDelayedDuplicateAfterWithdrawalRefused(t *testing.T) {
+	r := retryRun("team-a", "r1", courierv1alpha1.PhaseFailed, nil, nil)
+	srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+
+	duplicate := staleLineagePrecondition(r, actionRetry)
+	resp := post(t, srv, "/v1/runs/r1/retry",
+		`{"requestId":"req-a","precondition":"`+duplicate+`"}`, testToken, "")
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("submit A: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+	}
+
+	// The controller records A as settled and retains it as the last
+	// observed request ID; the annotation still carries A.
+	var got courierv1alpha1.CoderRun
+	if err := c.Get(context.Background(), ctrlclient.ObjectKey{Namespace: "team-a", Name: "r1"}, &got); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	got.Status.RetryRequest = &courierv1alpha1.RetryRequest{ID: "req-a", State: courierv1alpha1.RetryRequestStateRefused}
+	got.Status.LastRetryRequestID = "req-a"
+	if err := c.Update(context.Background(), &got); err != nil {
+		t.Fatalf("record A: %v", err)
+	}
+
+	// B supersedes A, confirmed against A's lineage.
+	bToken := lineagePreconditionOf(r, actionRetry, generationBoundLineage(t, c, courierv1alpha1.LastRetryRequestAnnotation, actionRetry, "req-a"))
+	resp = post(t, srv, "/v1/runs/r1/retry",
+		`{"requestId":"req-b","precondition":"`+bToken+`"}`, testToken, "")
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("supersede with B: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+	}
+
+	// The controller observes B as the last-seen request ID but does not
+	// record it; B is then withdrawn. The durable record still names A.
+	if err := c.Get(context.Background(), ctrlclient.ObjectKey{Namespace: "team-a", Name: "r1"}, &got); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	got.Status.LastRetryRequestID = "req-b"
+	delete(got.Annotations, courierv1alpha1.RetryAnnotation)
+	if err := c.Update(context.Background(), &got); err != nil {
+		t.Fatalf("withdraw B: %v", err)
+	}
+
+	resp = post(t, srv, "/v1/runs/r1/retry",
+		`{"requestId":"req-b","precondition":"`+bToken+`"}`, testToken, "")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("delayed duplicate: status = %d, want 200 (body %s)", resp.Code, resp.Body.String())
+	}
+	if gotResult := bodyResult(t, resp); gotResult.Result != resultAlreadyRequested {
+		t.Fatalf("delayed duplicate: result = %q, want already-requested", gotResult.Result)
+	}
+	if v, ok := annotationOf(t, c, "team-a", "r1", courierv1alpha1.RetryAnnotation); ok {
+		t.Fatalf("delayed duplicate re-armed the annotation with %q", v)
+	}
+
+	// The retained B still serves a fresh confirmation.
+	refreshed := lineagePreconditionOf(r, actionRetry, generationBoundLineage(t, c, courierv1alpha1.LastRetryRequestAnnotation, actionRetry, "req-b"))
+	resp = post(t, srv, "/v1/runs/r1/retry",
+		`{"requestId":"req-c","precondition":"`+refreshed+`"}`, testToken, "")
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("fresh confirmation: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+	}
+	if v, _ := annotationOf(t, c, "team-a", "r1", courierv1alpha1.RetryAnnotation); v != "req-c" {
+		t.Fatalf("annotation = %q, want req-c", v)
+	}
+}
+
+// TestReplayAfterWithdrawalWithFallbackMemoryAnswersAlreadyRequested pins
+// that a resubmit of the same ID after the live annotation was withdrawn
+// answers already-requested when fallback memory still names that ID,
+// without re-arming the annotation. A fresh ID bound to the same fallback
+// lineage still writes.
+func TestReplayAfterWithdrawalWithFallbackMemoryAnswersAlreadyRequested(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		action  string
+		path    string
+		phase   courierv1alpha1.Phase
+		liveKey string
+		lastKey string
+		oldID   string
+		freshID string
+		memory  string // last-accepted, retained, or record
+	}{
+		{name: "retry last-accepted", action: actionRetry, path: "/v1/runs/r1/retry", phase: courierv1alpha1.PhaseFailed, liveKey: courierv1alpha1.RetryAnnotation, lastKey: courierv1alpha1.LastRetryRequestAnnotation, oldID: "req-a", freshID: "req-b", memory: "last-accepted"},
+		{name: "retry retained", action: actionRetry, path: "/v1/runs/r1/retry", phase: courierv1alpha1.PhaseFailed, liveKey: courierv1alpha1.RetryAnnotation, lastKey: courierv1alpha1.LastRetryRequestAnnotation, oldID: "req-a", freshID: "req-b", memory: "retained"},
+		{name: "retry durable requested record", action: actionRetry, path: "/v1/runs/r1/retry", phase: courierv1alpha1.PhaseFailed, liveKey: courierv1alpha1.RetryAnnotation, lastKey: courierv1alpha1.LastRetryRequestAnnotation, oldID: "req-a", freshID: "req-b", memory: "record"},
+		{name: "soft-stop last-accepted", action: actionSoftStop, path: "/v1/runs/r1/soft-stop", phase: courierv1alpha1.PhaseRunning, liveKey: courierv1alpha1.SoftStopAnnotation, lastKey: courierv1alpha1.LastControlRequestAnnotation, oldID: "ss-a", freshID: "ss-b", memory: "last-accepted"},
+		{name: "soft-stop retained", action: actionSoftStop, path: "/v1/runs/r1/soft-stop", phase: courierv1alpha1.PhaseRunning, liveKey: courierv1alpha1.SoftStopAnnotation, lastKey: courierv1alpha1.LastControlRequestAnnotation, oldID: "ss-a", freshID: "ss-b", memory: "retained"},
+		{name: "soft-stop durable record", action: actionSoftStop, path: "/v1/runs/r1/soft-stop", phase: courierv1alpha1.PhaseRunning, liveKey: courierv1alpha1.SoftStopAnnotation, lastKey: courierv1alpha1.LastControlRequestAnnotation, oldID: "ss-a", freshID: "ss-b", memory: "record"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run("r1", "team-a", tc.phase, nil)
+			switch tc.memory {
+			case "last-accepted":
+				r.Annotations = map[string]string{tc.lastKey: precondition.EncodeAcceptedRequest(tc.oldID, time.Now())}
+			case "retained":
+				switch tc.action {
+				case actionRetry:
+					r.Status.LastRetryRequestID = tc.oldID
+					r.Status.LastRetryRequestAt = precondition.EncodeStamp(time.Now())
+				case actionSoftStop:
+					r.Status.LastControlRequestID = tc.oldID
+					r.Status.LastControlRequestAt = precondition.EncodeStamp(time.Now())
+				}
+			case "record":
+				switch tc.action {
+				case actionRetry:
+					r.Status.RetryRequest = &courierv1alpha1.RetryRequest{ID: tc.oldID, State: courierv1alpha1.RetryRequestStateRequested}
+				case actionSoftStop:
+					r.Status.ControlRequest = &courierv1alpha1.ControlRequest{ID: tc.oldID, Kind: courierv1alpha1.ControlRequestSoftStop}
+				}
+			}
+			srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+			token := lineagePreconditionOf(r, tc.action, precondition.Lineage(tc.action, tc.oldID))
+			resp := post(t, srv, tc.path, `{"requestId":"`+tc.oldID+`","precondition":"`+token+`"}`, testToken, "")
+			if resp.Code != http.StatusOK {
+				t.Fatalf("replay: status = %d, want 200 (body %s)", resp.Code, resp.Body.String())
+			}
+			if got := bodyResult(t, resp); got.Result != resultAlreadyRequested {
+				t.Fatalf("replay: result = %q, want already-requested", got.Result)
+			}
+			if _, ok := annotationOf(t, c, "team-a", "r1", tc.liveKey); ok {
+				t.Fatal("replay re-armed the withdrawn annotation")
+			}
+			resp = post(t, srv, tc.path, `{"requestId":"`+tc.freshID+`","precondition":"`+token+`"}`, testToken, "")
+			if resp.Code != http.StatusAccepted {
+				t.Fatalf("fresh: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+			}
+			if v, _ := annotationOf(t, c, "team-a", "r1", tc.liveKey); v != tc.freshID {
+				t.Fatalf("fresh annotation = %q, want %s", v, tc.freshID)
+			}
+		})
+	}
+}
+
+// TestLegacyReplayAfterWithdrawalRearms pins that the withdrawn-fallback
+// already-requested answer is versioned only: a legacy wire (no precondition
+// or an attempt-only token) resubmitting the same ID after a withdrawal
+// re-arms the annotation, as before the fallback block existed, regardless
+// of which fallback memory names the ID.
+func TestLegacyReplayAfterWithdrawalRearms(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		action  string
+		path    string
+		phase   courierv1alpha1.Phase
+		liveKey string
+		lastKey string
+		id      string
+		memory  string // last-accepted, retained, or record
+	}{
+		{name: "retry last-accepted", action: actionRetry, path: "/v1/runs/r1/retry", phase: courierv1alpha1.PhaseFailed, liveKey: courierv1alpha1.RetryAnnotation, lastKey: courierv1alpha1.LastRetryRequestAnnotation, id: "req-a", memory: "last-accepted"},
+		{name: "retry retained", action: actionRetry, path: "/v1/runs/r1/retry", phase: courierv1alpha1.PhaseFailed, liveKey: courierv1alpha1.RetryAnnotation, lastKey: courierv1alpha1.LastRetryRequestAnnotation, id: "req-a", memory: "retained"},
+		{name: "retry durable requested record", action: actionRetry, path: "/v1/runs/r1/retry", phase: courierv1alpha1.PhaseFailed, liveKey: courierv1alpha1.RetryAnnotation, lastKey: courierv1alpha1.LastRetryRequestAnnotation, id: "req-a", memory: "record"},
+		{name: "soft-stop last-accepted", action: actionSoftStop, path: "/v1/runs/r1/soft-stop", phase: courierv1alpha1.PhaseRunning, liveKey: courierv1alpha1.SoftStopAnnotation, lastKey: courierv1alpha1.LastControlRequestAnnotation, id: "ss-a", memory: "last-accepted"},
+		{name: "soft-stop retained", action: actionSoftStop, path: "/v1/runs/r1/soft-stop", phase: courierv1alpha1.PhaseRunning, liveKey: courierv1alpha1.SoftStopAnnotation, lastKey: courierv1alpha1.LastControlRequestAnnotation, id: "ss-a", memory: "retained"},
+		{name: "soft-stop durable record", action: actionSoftStop, path: "/v1/runs/r1/soft-stop", phase: courierv1alpha1.PhaseRunning, liveKey: courierv1alpha1.SoftStopAnnotation, lastKey: courierv1alpha1.LastControlRequestAnnotation, id: "ss-a", memory: "record"},
+	} {
+		for _, wire := range []string{"absent", "attempt-only"} {
+			t.Run(tc.name+"/"+wire, func(t *testing.T) {
+				r := run("r1", "team-a", tc.phase, nil)
+				switch tc.memory {
+				case "last-accepted":
+					r.Annotations = map[string]string{tc.lastKey: precondition.EncodeAcceptedRequest(tc.id, time.Now())}
+				case "retained":
+					switch tc.action {
+					case actionRetry:
+						r.Status.LastRetryRequestID = tc.id
+						r.Status.LastRetryRequestAt = precondition.EncodeStamp(time.Now())
+					case actionSoftStop:
+						r.Status.LastControlRequestID = tc.id
+						r.Status.LastControlRequestAt = precondition.EncodeStamp(time.Now())
+					}
+				case "record":
+					switch tc.action {
+					case actionRetry:
+						r.Status.RetryRequest = &courierv1alpha1.RetryRequest{ID: tc.id, State: courierv1alpha1.RetryRequestStateRequested}
+					case actionSoftStop:
+						r.Status.ControlRequest = &courierv1alpha1.ControlRequest{ID: tc.id, Kind: courierv1alpha1.ControlRequestSoftStop}
+					}
+				}
+				srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+				body := `{"requestId":"` + tc.id + `"`
+				if wire == "attempt-only" {
+					body += `,"precondition":"` + preconditionOf(t, r) + `"`
+				}
+				body += `}`
+				resp := post(t, srv, tc.path, body, testToken, "")
+				if resp.Code != http.StatusAccepted {
+					t.Fatalf("legacy replay: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+				}
+				if v, ok := annotationOf(t, c, "team-a", "r1", tc.liveKey); !ok || v != tc.id {
+					t.Fatalf("legacy replay: annotation = %q (present %v), want %s re-armed", v, ok, tc.id)
+				}
+			})
+		}
+	}
+}
+
+// TestSequencedAcceptedMemoryOutranksRetainedDespiteEarlierStamp pins that
+// the action API orders fallback memories by sequence first: an accepted
+// memory with a higher sequence and an earlier stamp names the current
+// request, so a token bound to it matches and a fresh ID writes.
+func TestSequencedAcceptedMemoryOutranksRetainedDespiteEarlierStamp(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		action  string
+		path    string
+		phase   courierv1alpha1.Phase
+		liveKey string
+		lastKey string
+	}{
+		{name: "retry", action: actionRetry, path: "/v1/runs/r1/retry", phase: courierv1alpha1.PhaseFailed, liveKey: courierv1alpha1.RetryAnnotation, lastKey: courierv1alpha1.LastRetryRequestAnnotation},
+		{name: "soft-stop", action: actionSoftStop, path: "/v1/runs/r1/soft-stop", phase: courierv1alpha1.PhaseRunning, liveKey: courierv1alpha1.SoftStopAnnotation, lastKey: courierv1alpha1.LastControlRequestAnnotation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run("r1", "team-a", tc.phase, map[string]string{
+				tc.lastKey: precondition.EncodeAcceptedRequestWithSequence("old-accepted", time.Now().Add(-time.Hour), "20"),
+			})
+			switch tc.action {
+			case actionRetry:
+				r.Status.LastRetryRequestID = "old-retained"
+				r.Status.LastRetryRequestAt = precondition.EncodeStamp(time.Now())
+				r.Status.LastRetryRequestSequence = "10"
+			case actionSoftStop:
+				r.Status.LastControlRequestID = "old-retained"
+				r.Status.LastControlRequestAt = precondition.EncodeStamp(time.Now())
+				r.Status.LastControlRequestSequence = "10"
+			}
+			srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+			token := lineagePreconditionOf(r, tc.action, precondition.LineageWithGeneration(tc.action, "old-accepted", "20"))
+			resp := post(t, srv, tc.path, `{"requestId":"fresh-1","precondition":"`+token+`"}`, testToken, "")
+			if resp.Code != http.StatusAccepted {
+				t.Fatalf("status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+			}
+			if v, _ := annotationOf(t, c, "team-a", "r1", tc.liveKey); v != "fresh-1" {
+				t.Fatalf("annotation = %q, want fresh-1", v)
+			}
+		})
+	}
+}
+
+// TestReacceptedSameIDRefusesOldOccurrenceToken pins generation binding: a
+// token minted against request X's first acceptance (last-accepted sequence
+// 10) is stale once X is re-accepted under sequence 20, even though the ID,
+// phase, and attempt state are unchanged. A duplicate of a new request A
+// carrying the old token must not write over X.
+func TestReacceptedSameIDRefusesOldOccurrenceToken(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		action  string
+		path    string
+		phase   courierv1alpha1.Phase
+		liveKey string
+		lastKey string
+		idX     string
+		idA     string
+	}{
+		{name: "retry", action: actionRetry, path: "/v1/runs/r1/retry", phase: courierv1alpha1.PhaseFailed, liveKey: courierv1alpha1.RetryAnnotation, lastKey: courierv1alpha1.LastRetryRequestAnnotation, idX: "req-x", idA: "req-a"},
+		{name: "soft-stop", action: actionSoftStop, path: "/v1/runs/r1/soft-stop", phase: courierv1alpha1.PhaseRunning, liveKey: courierv1alpha1.SoftStopAnnotation, lastKey: courierv1alpha1.LastControlRequestAnnotation, idX: "ss-x", idA: "ss-a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run("r1", "team-a", tc.phase, map[string]string{
+				tc.liveKey: tc.idX,
+				tc.lastKey: precondition.EncodeAcceptedRequestWithSequence(tc.idX, time.Now().Add(-time.Hour), "10"),
+			})
+			srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+
+			oldToken := lineagePreconditionOf(r, tc.action, precondition.LineageWithGeneration(tc.action, tc.idX, "10"))
+
+			// X is re-accepted: same live ID, new last-accepted sequence.
+			var got courierv1alpha1.CoderRun
+			if err := c.Get(context.Background(), ctrlclient.ObjectKey{Namespace: "team-a", Name: "r1"}, &got); err != nil {
+				t.Fatalf("get run: %v", err)
+			}
+			if got.Annotations == nil {
+				got.Annotations = map[string]string{}
+			}
+			got.Annotations[tc.lastKey] = precondition.EncodeAcceptedRequestWithSequence(tc.idX, time.Now(), "20")
+			if err := c.Update(context.Background(), &got); err != nil {
+				t.Fatalf("re-accept X: %v", err)
+			}
+
+			resp := post(t, srv, tc.path, `{"requestId":"`+tc.idA+`","precondition":"`+oldToken+`"}`, testToken, "")
+			if resp.Code != http.StatusConflict {
+				t.Fatalf("duplicate: status = %d, want 409 (body %s)", resp.Code, resp.Body.String())
+			}
+			if got := bodyResult(t, resp); got.Result != resultRefused || got.Reason != reasonStaleTarget {
+				t.Fatalf("duplicate: result = %q/%q, want refused/stale-target", got.Result, got.Reason)
+			}
+			if v, _ := annotationOf(t, c, "team-a", "r1", tc.liveKey); v != tc.idX {
+				t.Fatalf("live annotation = %q, want %s left intact", v, tc.idX)
+			}
+			if v, _ := annotationOf(t, c, "team-a", "r1", tc.lastKey); func() string { _, _, _, seq, _ := precondition.DecodeAcceptedRequestSequence(v); return seq }() != "20" {
+				t.Fatalf("last-accepted annotation = %q, want sequence 20 untouched", v)
+			}
+
+			freshToken := lineagePreconditionOf(r, tc.action, precondition.LineageWithGeneration(tc.action, tc.idX, "20"))
+			resp = post(t, srv, tc.path, `{"requestId":"`+tc.idA+`","precondition":"`+freshToken+`"}`, testToken, "")
+			if resp.Code != http.StatusAccepted {
+				t.Fatalf("fresh: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+			}
+			if v, _ := annotationOf(t, c, "team-a", "r1", tc.liveKey); v != tc.idA {
+				t.Fatalf("fresh annotation = %q, want %s", v, tc.idA)
+			}
+		})
+	}
+}
+
+// withdrawActionAnnotation simulates the operator removing the live action
+// annotation before the controller observes the request: only the annotation
+// goes, and no status field or durable record changes.
+func withdrawActionAnnotation(t *testing.T, c ctrlclient.Client, key string) {
+	t.Helper()
+	var got courierv1alpha1.CoderRun
+	if err := c.Get(context.Background(), ctrlclient.ObjectKey{Namespace: "team-a", Name: "r1"}, &got); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	delete(got.Annotations, key)
+	if err := c.Update(context.Background(), &got); err != nil {
+		t.Fatalf("withdraw annotation: %v", err)
+	}
+}
+
+// TestRestoredIDAfterInterveningObservationRefusesOldOccurrenceToken pins
+// generation binding across a kubectl round trip: A is accepted through the
+// API, kubectl writes B and the controller observes it, then kubectl restores
+// A. The restored A is a new occurrence — its lineage generation advances to
+// the intervening observation's sequence — so a token minted against the
+// original acceptance is stale, while a fresh token is accepted.
+func TestRestoredIDAfterInterveningObservationRefusesOldOccurrenceToken(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		action  string
+		path    string
+		phase   courierv1alpha1.Phase
+		liveKey string
+		lastKey string
+		idA     string
+		idB     string
+		idC     string
+	}{
+		{name: "retry", action: actionRetry, path: "/v1/runs/r1/retry", phase: courierv1alpha1.PhaseFailed, liveKey: courierv1alpha1.RetryAnnotation, lastKey: courierv1alpha1.LastRetryRequestAnnotation, idA: "req-a", idB: "req-b", idC: "req-c"},
+		{name: "soft-stop", action: actionSoftStop, path: "/v1/runs/r1/soft-stop", phase: courierv1alpha1.PhaseRunning, liveKey: courierv1alpha1.SoftStopAnnotation, lastKey: courierv1alpha1.LastControlRequestAnnotation, idA: "ss-a", idB: "ss-b", idC: "ss-c"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			at := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+			r := run("r1", "team-a", tc.phase, map[string]string{
+				tc.liveKey: tc.idA,
+				tc.lastKey: precondition.EncodeAcceptedRequestWithSequence(tc.idA, at, "10"),
+			})
+			switch tc.action {
+			case actionRetry:
+				r.Status.LastRetryRequestID = tc.idB
+				r.Status.LastRetryRequestAt = precondition.EncodeStamp(at.Add(time.Minute))
+				r.Status.LastRetryRequestSequence = "20"
+			case actionSoftStop:
+				r.Status.LastControlRequestID = tc.idB
+				r.Status.LastControlRequestAt = precondition.EncodeStamp(at.Add(time.Minute))
+				r.Status.LastControlRequestSequence = "20"
+			}
+			srv, _, _ := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+
+			oldToken := lineagePreconditionOf(r, tc.action, precondition.LineageWithGeneration(tc.action, tc.idA, "10"))
+			resp := post(t, srv, tc.path, `{"requestId":"`+tc.idC+`","precondition":"`+oldToken+`"}`, testToken, "")
+			if resp.Code != http.StatusConflict {
+				t.Fatalf("old occurrence: status = %d, want 409 (body %s)", resp.Code, resp.Body.String())
+			}
+			if got := bodyResult(t, resp); got.Result != resultRefused || got.Reason != reasonStaleTarget {
+				t.Fatalf("old occurrence: result = %q/%q, want refused/stale-target", got.Result, got.Reason)
+			}
+
+			freshToken := lineagePreconditionOf(r, tc.action, precondition.LineageWithGeneration(tc.action, tc.idA, "20"))
+			resp = post(t, srv, tc.path, `{"requestId":"`+tc.idC+`","precondition":"`+freshToken+`"}`, testToken, "")
+			if resp.Code != http.StatusAccepted {
+				t.Fatalf("fresh occurrence: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+			}
+		})
+	}
+}
+
+// TestDelayedDuplicateAfterUnobservedWithdrawalRefused pins the window the
+// acceptance-time annotation exists for: A is confirmed against the no-request
+// lineage and accepted, B supersedes it, and B is then withdrawn before the
+// controller observes either request — no status field or record changes. The
+// lineage identity must not fall back to the no-request digest: A's delayed
+// duplicate, still carrying the confirmation it was minted with, is refused
+// instead of re-arming, and a fresh confirmation bound to B's retained
+// lineage is still accepted.
+func TestDelayedDuplicateAfterUnobservedWithdrawalRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		action  string
+		path    string
+		phase   courierv1alpha1.Phase
+		liveKey string
+		lastKey string
+		idA     string
+		idB     string
+		idC     string
+	}{
+		{
+			name: "retry", action: actionRetry, path: "/v1/runs/r1/retry", phase: courierv1alpha1.PhaseFailed,
+			liveKey: courierv1alpha1.RetryAnnotation, lastKey: courierv1alpha1.LastRetryRequestAnnotation,
+			idA: "req-a", idB: "req-b", idC: "req-c",
+		},
+		{
+			name: "soft-stop", action: actionSoftStop, path: "/v1/runs/r1/soft-stop", phase: courierv1alpha1.PhaseRunning,
+			liveKey: courierv1alpha1.SoftStopAnnotation, lastKey: courierv1alpha1.LastControlRequestAnnotation,
+			idA: "ss-a", idB: "ss-b", idC: "ss-c",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run("r1", "team-a", tc.phase, nil)
+			srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+
+			// A is confirmed against the no-request lineage and accepted; the
+			// acceptance-time annotation records it.
+			duplicate := staleLineagePrecondition(r, tc.action)
+			resp := post(t, srv, tc.path, `{"requestId":"`+tc.idA+`","precondition":"`+duplicate+`"}`, testToken, "")
+			if resp.Code != http.StatusAccepted {
+				t.Fatalf("submit A: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+			}
+			if v, _ := annotationOf(t, c, "team-a", "r1", tc.lastKey); func() string { id, _, _ := precondition.DecodeAcceptedRequest(v); return id }() != tc.idA {
+				t.Fatalf("last-accepted annotation = %q, want %s", v, tc.idA)
+			}
+
+			// B supersedes A, confirmed against A's lineage.
+			current := lineagePreconditionOf(r, tc.action, generationBoundLineage(t, c, tc.lastKey, tc.action, tc.idA))
+			resp = post(t, srv, tc.path, `{"requestId":"`+tc.idB+`","precondition":"`+current+`"}`, testToken, "")
+			if resp.Code != http.StatusAccepted {
+				t.Fatalf("submit B: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+			}
+
+			// B is withdrawn before the controller observes either request:
+			// only the live annotation goes; no status field or record changes.
+			withdrawActionAnnotation(t, c, tc.liveKey)
+
+			// A's delayed duplicate carries the confirmation prepared before
+			// any request existed. The acceptance-time annotation names B, so
+			// the duplicate is refused instead of re-arming A.
+			resp = post(t, srv, tc.path, `{"requestId":"`+tc.idA+`","precondition":"`+duplicate+`"}`, testToken, "")
+			if resp.Code != http.StatusConflict {
+				t.Fatalf("delayed duplicate: status = %d, want 409 (body %s)", resp.Code, resp.Body.String())
+			}
+			if got := bodyResult(t, resp); got.Result != resultRefused || got.Reason != reasonStaleTarget {
+				t.Fatalf("delayed duplicate: result = %q/%q, want refused/stale-target", got.Result, got.Reason)
+			}
+			if v, ok := annotationOf(t, c, "team-a", "r1", tc.liveKey); ok {
+				t.Fatalf("delayed duplicate re-armed the annotation with %q", v)
+			}
+			if v, _ := annotationOf(t, c, "team-a", "r1", tc.lastKey); func() string { id, _, _ := precondition.DecodeAcceptedRequest(v); return id }() != tc.idB {
+				t.Fatalf("last-accepted annotation = %q, want %s untouched", v, tc.idB)
+			}
+
+			// A fresh confirmation bound to B's retained lineage is accepted.
+			refreshed := lineagePreconditionOf(r, tc.action, generationBoundLineage(t, c, tc.lastKey, tc.action, tc.idB))
+			resp = post(t, srv, tc.path, `{"requestId":"`+tc.idC+`","precondition":"`+refreshed+`"}`, testToken, "")
+			if resp.Code != http.StatusAccepted {
+				t.Fatalf("fresh confirmation: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+			}
+			if v, _ := annotationOf(t, c, "team-a", "r1", tc.liveKey); v != tc.idC {
+				t.Fatalf("annotation = %q, want %s", v, tc.idC)
+			}
+		})
+	}
+}
+
+// TestDelayedDuplicateAfterKubectlSupersessionRefused pins ordering across
+// API and kubectl writes: A is accepted through the API, then kubectl sets B
+// and the controller observes B (newer than the acceptance), then B is
+// withdrawn. The retained B, not the older last-accepted A, names the
+// current request, so A's delayed duplicate is refused.
+func TestDelayedDuplicateAfterKubectlSupersessionRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		action  string
+		path    string
+		phase   courierv1alpha1.Phase
+		liveKey string
+		lastKey string
+		idA     string
+		idB     string
+		idC     string
+	}{
+		{name: "retry", action: actionRetry, path: "/v1/runs/r1/retry", phase: courierv1alpha1.PhaseFailed, liveKey: courierv1alpha1.RetryAnnotation, lastKey: courierv1alpha1.LastRetryRequestAnnotation, idA: "req-a", idB: "req-b", idC: "req-c"},
+		{name: "soft-stop", action: actionSoftStop, path: "/v1/runs/r1/soft-stop", phase: courierv1alpha1.PhaseRunning, liveKey: courierv1alpha1.SoftStopAnnotation, lastKey: courierv1alpha1.LastControlRequestAnnotation, idA: "ss-a", idB: "ss-b", idC: "ss-c"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run("r1", "team-a", tc.phase, nil)
+			srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+
+			duplicate := staleLineagePrecondition(r, tc.action)
+			resp := post(t, srv, tc.path, `{"requestId":"`+tc.idA+`","precondition":"`+duplicate+`"}`, testToken, "")
+			if resp.Code != http.StatusAccepted {
+				t.Fatalf("submit A: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+			}
+
+			// kubectl supersedes with B; the controller observes B, stamped
+			// after the API acceptance, and B is then withdrawn.
+			var got courierv1alpha1.CoderRun
+			if err := c.Get(context.Background(), ctrlclient.ObjectKey{Namespace: "team-a", Name: "r1"}, &got); err != nil {
+				t.Fatalf("get run: %v", err)
+			}
+			if got.Annotations == nil {
+				got.Annotations = map[string]string{}
+			}
+			got.Annotations[tc.liveKey] = tc.idB
+			observedAt := precondition.EncodeStamp(time.Now().Add(time.Minute))
+			switch tc.action {
+			case actionRetry:
+				got.Status.LastRetryRequestID = tc.idB
+				got.Status.LastRetryRequestAt = observedAt
+			case actionSoftStop:
+				got.Status.LastControlRequestID = tc.idB
+				got.Status.LastControlRequestAt = observedAt
+			}
+			if err := c.Update(context.Background(), &got); err != nil {
+				t.Fatalf("observe kubectl B: %v", err)
+			}
+			delete(got.Annotations, tc.liveKey)
+			if err := c.Update(context.Background(), &got); err != nil {
+				t.Fatalf("withdraw B: %v", err)
+			}
+
+			resp = post(t, srv, tc.path, `{"requestId":"`+tc.idA+`","precondition":"`+duplicate+`"}`, testToken, "")
+			if resp.Code != http.StatusConflict {
+				t.Fatalf("delayed duplicate: status = %d, want 409 (body %s)", resp.Code, resp.Body.String())
+			}
+			if gotResult := bodyResult(t, resp); gotResult.Result != resultRefused || gotResult.Reason != reasonStaleTarget {
+				t.Fatalf("delayed duplicate: result = %q/%q, want refused/stale-target", gotResult.Result, gotResult.Reason)
+			}
+			if v, ok := annotationOf(t, c, "team-a", "r1", tc.liveKey); ok {
+				t.Fatalf("delayed duplicate re-armed the annotation with %q", v)
+			}
+
+			refreshed := lineagePreconditionOf(r, tc.action, precondition.Lineage(tc.action, tc.idB))
+			resp = post(t, srv, tc.path, `{"requestId":"`+tc.idC+`","precondition":"`+refreshed+`"}`, testToken, "")
+			if resp.Code != http.StatusAccepted {
+				t.Fatalf("fresh confirmation: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+			}
+		})
+	}
+}
+
+// TestDelayedDuplicateAfterAPIAcceptanceOverRetainedRefused pins the reverse
+// ordering: the controller retained B from an older kubectl write, then the
+// API accepts A (newer) and A is withdrawn before any observation. The
+// last-accepted A, not the older retained B, names the current request, so
+// B's delayed duplicate is refused.
+func TestDelayedDuplicateAfterAPIAcceptanceOverRetainedRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		action  string
+		path    string
+		phase   courierv1alpha1.Phase
+		liveKey string
+		lastKey string
+		idA     string
+		idB     string
+		idC     string
+	}{
+		{name: "retry", action: actionRetry, path: "/v1/runs/r1/retry", phase: courierv1alpha1.PhaseFailed, liveKey: courierv1alpha1.RetryAnnotation, lastKey: courierv1alpha1.LastRetryRequestAnnotation, idA: "req-a", idB: "req-b", idC: "req-c"},
+		{name: "soft-stop", action: actionSoftStop, path: "/v1/runs/r1/soft-stop", phase: courierv1alpha1.PhaseRunning, liveKey: courierv1alpha1.SoftStopAnnotation, lastKey: courierv1alpha1.LastControlRequestAnnotation, idA: "ss-a", idB: "ss-b", idC: "ss-c"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run("r1", "team-a", tc.phase, map[string]string{tc.liveKey: tc.idB})
+			switch tc.action {
+			case actionRetry:
+				r.Status.LastRetryRequestID = tc.idB
+				r.Status.LastRetryRequestAt = precondition.EncodeStamp(time.Now().Add(-time.Hour))
+			case actionSoftStop:
+				r.Status.LastControlRequestID = tc.idB
+				r.Status.LastControlRequestAt = precondition.EncodeStamp(time.Now().Add(-time.Hour))
+			}
+			srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+
+			bToken := lineagePreconditionOf(r, tc.action, precondition.Lineage(tc.action, tc.idB))
+			resp := post(t, srv, tc.path, `{"requestId":"`+tc.idA+`","precondition":"`+bToken+`"}`, testToken, "")
+			if resp.Code != http.StatusAccepted {
+				t.Fatalf("submit A: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+			}
+
+			// A is withdrawn before the controller observes it; the retained
+			// B stamp predates the acceptance.
+			var got courierv1alpha1.CoderRun
+			if err := c.Get(context.Background(), ctrlclient.ObjectKey{Namespace: "team-a", Name: "r1"}, &got); err != nil {
+				t.Fatalf("get run: %v", err)
+			}
+			delete(got.Annotations, tc.liveKey)
+			if err := c.Update(context.Background(), &got); err != nil {
+				t.Fatalf("withdraw A: %v", err)
+			}
+
+			resp = post(t, srv, tc.path, `{"requestId":"`+tc.idB+`","precondition":"`+bToken+`"}`, testToken, "")
+			if resp.Code != http.StatusConflict {
+				t.Fatalf("delayed duplicate: status = %d, want 409 (body %s)", resp.Code, resp.Body.String())
+			}
+			if gotResult := bodyResult(t, resp); gotResult.Result != resultRefused || gotResult.Reason != reasonStaleTarget {
+				t.Fatalf("delayed duplicate: result = %q/%q, want refused/stale-target", gotResult.Result, gotResult.Reason)
+			}
+			if v, ok := annotationOf(t, c, "team-a", "r1", tc.liveKey); ok {
+				t.Fatalf("delayed duplicate re-armed the annotation with %q", v)
+			}
+
+			refreshed := lineagePreconditionOf(r, tc.action, generationBoundLineage(t, c, tc.lastKey, tc.action, tc.idA))
+			resp = post(t, srv, tc.path, `{"requestId":"`+tc.idC+`","precondition":"`+refreshed+`"}`, testToken, "")
+			if resp.Code != http.StatusAccepted {
+				t.Fatalf("fresh confirmation: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+			}
+		})
+	}
+}
+
+// TestReplayOfCurrentRequestWithStaleLineageAnswersAlreadyRequested pins that
+// the idempotent replay still answers before the precondition is read: the
+// current request's own confirmation is stale the moment the request is
+// recorded, so a replay of that request must answer already-requested rather
+// than refuse it as a stale target.
+func TestReplayOfCurrentRequestWithStaleLineageAnswersAlreadyRequested(t *testing.T) {
+	t.Run("soft-stop", func(t *testing.T) {
+		r := controlRun("team-a", "r1",
+			map[string]string{courierv1alpha1.SoftStopAnnotation: "ss-a"},
+			&courierv1alpha1.ControlRequest{ID: "ss-a", Kind: courierv1alpha1.ControlRequestSoftStop})
+		srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+		stale := staleLineagePrecondition(r, actionSoftStop)
+		resp := post(t, srv, "/v1/runs/r1/soft-stop",
+			`{"requestId":"ss-a","precondition":"`+stale+`"}`, testToken, "")
+		if resp.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body %s)", resp.Code, resp.Body.String())
+		}
+		if got := bodyResult(t, resp); got.Result != resultAlreadyRequested {
+			t.Fatalf("result = %q, want already-requested", got.Result)
+		}
+		if v, _ := annotationOf(t, c, "team-a", "r1", courierv1alpha1.SoftStopAnnotation); v != "ss-a" {
+			t.Fatalf("annotation = %q, want ss-a unchanged", v)
+		}
+	})
+
+	for _, tc := range []struct {
+		name  string
+		run   *courierv1alpha1.CoderRun
+		state courierv1alpha1.RetryRequestState
+	}{
+		{
+			name:  "retry pending request",
+			run:   retryRun("team-a", "r1", courierv1alpha1.PhaseFailed, map[string]string{courierv1alpha1.RetryAnnotation: "req-a"}, nil),
+			state: courierv1alpha1.RetryRequestStateRequested,
+		},
+		{
+			name: "retry settled request",
+			run: retryRun("team-a", "r1", courierv1alpha1.PhaseFailed,
+				map[string]string{courierv1alpha1.RetryAnnotation: "req-a"},
+				&courierv1alpha1.RetryRequest{ID: "req-a", State: courierv1alpha1.RetryRequestStateRefused}),
+			state: courierv1alpha1.RetryRequestStateRefused,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _, c := newTestServer(t, []ctrlclient.Object{tc.run}, serverOpts{defNS: "team-a"})
+			stale := staleLineagePrecondition(tc.run, actionRetry)
+			resp := post(t, srv, "/v1/runs/r1/retry",
+				`{"requestId":"req-a","precondition":"`+stale+`"}`, testToken, "")
+			if resp.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body %s)", resp.Code, resp.Body.String())
+			}
+			if got := bodyResult(t, resp); got.Result != resultAlreadyRequested {
+				t.Fatalf("result = %q, want already-requested", got.Result)
+			}
+			if v, _ := annotationOf(t, c, "team-a", "r1", courierv1alpha1.RetryAnnotation); v != "req-a" {
+				t.Fatalf("annotation = %q, want req-a unchanged", v)
+			}
+		})
+	}
+}
+
+// TestLegacyAttemptPreconditionKeepsAttemptStateOnlyBehavior pins the
+// capability negotiation: a caller that sends the legacy 64-hex attempt token
+// is on the old wire, so it keeps the attempt-state-only check and is accepted
+// when the attempt state matches — even though the request lineage moved on.
+func TestLegacyAttemptPreconditionKeepsAttemptStateOnlyBehavior(t *testing.T) {
+	t.Run("soft-stop", func(t *testing.T) {
+		r := controlRun("team-a", "r1",
+			map[string]string{courierv1alpha1.SoftStopAnnotation: "ss-b"},
+			&courierv1alpha1.ControlRequest{ID: "ss-b", Kind: courierv1alpha1.ControlRequestSoftStop})
+		srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+		legacy := preconditionOf(t, r)
+		resp := post(t, srv, "/v1/runs/r1/soft-stop",
+			`{"requestId":"ss-c","precondition":"`+legacy+`"}`, testToken, "")
+		if resp.Code != http.StatusAccepted {
+			t.Fatalf("status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+		}
+		if v, _ := annotationOf(t, c, "team-a", "r1", courierv1alpha1.SoftStopAnnotation); v != "ss-c" {
+			t.Fatalf("annotation = %q, want ss-c", v)
+		}
+	})
+
+	t.Run("retry", func(t *testing.T) {
+		r := retryRun("team-a", "r1", courierv1alpha1.PhaseFailed,
+			map[string]string{courierv1alpha1.RetryAnnotation: "req-b"}, nil)
+		srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+		legacy := preconditionOf(t, r)
+		resp := post(t, srv, "/v1/runs/r1/retry",
+			`{"requestId":"req-c","precondition":"`+legacy+`"}`, testToken, "")
+		if resp.Code != http.StatusAccepted {
+			t.Fatalf("status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+		}
+		if v, _ := annotationOf(t, c, "team-a", "r1", courierv1alpha1.RetryAnnotation); v != "req-c" {
+			t.Fatalf("annotation = %q, want req-c", v)
+		}
+	})
+}
+
+// TestLineagePreconditionMatchesReadProjection pins that the read model and the
+// action API compute the same lineage-bound precondition for the same run. The
+// read model projects the lineage digest; the API recomputes the token from the
+// authoritative run. If those diverged, every lineage-bound confirmation would
+// be either wrongly refused or wrongly accepted. The shapes cover each way a
+// run can name its current request: the annotation, the durable record, or
+// both.
+func TestLineagePreconditionMatchesReadProjection(t *testing.T) {
+	at := metav1.NewTime(time.Date(2026, 12, 21, 20, 0, 0, 0, time.UTC))
+	shapes := []struct {
+		name          string
+		annotations   map[string]string
+		control       *courierv1alpha1.ControlRequest
+		retry         *courierv1alpha1.RetryRequest
+		lastRetryID   string
+		lastControlID string
+	}{
+		{
+			name:        "annotation and record",
+			annotations: map[string]string{courierv1alpha1.SoftStopAnnotation: "ss-1", courierv1alpha1.RetryAnnotation: "req-1"},
+			control:     &courierv1alpha1.ControlRequest{ID: "ss-1", Kind: courierv1alpha1.ControlRequestSoftStop},
+			retry:       &courierv1alpha1.RetryRequest{ID: "req-1", State: courierv1alpha1.RetryRequestStateRequested},
+		},
+		{
+			name:        "record only",
+			annotations: nil,
+			control:     &courierv1alpha1.ControlRequest{ID: "ss-1", Kind: courierv1alpha1.ControlRequestSoftStop},
+			retry:       &courierv1alpha1.RetryRequest{ID: "req-1", State: courierv1alpha1.RetryRequestStateRequested},
+		},
+		{
+			name:        "annotation only",
+			annotations: map[string]string{courierv1alpha1.SoftStopAnnotation: "ss-1", courierv1alpha1.RetryAnnotation: "req-1"},
+		},
+		{
+			name: "last-accepted annotation only",
+			annotations: map[string]string{
+				courierv1alpha1.LastRetryRequestAnnotation:   "req-1",
+				courierv1alpha1.LastControlRequestAnnotation: "ss-1",
+			},
+		},
+		{
+			name: "sequenced last-accepted annotation only",
+			annotations: map[string]string{
+				courierv1alpha1.LastRetryRequestAnnotation:   precondition.EncodeAcceptedRequestWithSequence("req-1", time.Date(2026, 12, 21, 20, 0, 0, 0, time.UTC), "42"),
+				courierv1alpha1.LastControlRequestAnnotation: precondition.EncodeAcceptedRequestWithSequence("ss-1", time.Date(2026, 12, 21, 20, 0, 0, 0, time.UTC), "42"),
+			},
+		},
+		{
+			name: "live annotation with sequenced last-accepted naming it",
+			annotations: map[string]string{
+				courierv1alpha1.SoftStopAnnotation:           "ss-1",
+				courierv1alpha1.RetryAnnotation:              "req-1",
+				courierv1alpha1.LastRetryRequestAnnotation:   precondition.EncodeAcceptedRequestWithSequence("req-1", time.Date(2026, 12, 21, 20, 0, 0, 0, time.UTC), "42"),
+				courierv1alpha1.LastControlRequestAnnotation: precondition.EncodeAcceptedRequestWithSequence("ss-1", time.Date(2026, 12, 21, 20, 0, 0, 0, time.UTC), "42"),
+			},
+		},
+		{
+			name: "last-accepted annotation outranks retained status ID",
+			annotations: map[string]string{
+				courierv1alpha1.LastRetryRequestAnnotation:   "req-1",
+				courierv1alpha1.LastControlRequestAnnotation: "ss-1",
+			},
+			lastRetryID:   "req-0",
+			lastControlID: "ss-0",
+			control:       &courierv1alpha1.ControlRequest{ID: "ss-0", Kind: courierv1alpha1.ControlRequestSoftStop},
+			retry:         &courierv1alpha1.RetryRequest{ID: "req-0", State: courierv1alpha1.RetryRequestStateRefused},
+		},
+		{
+			name:        "no request at all",
+			annotations: nil,
+		},
+	}
+	for _, shape := range shapes {
+		t.Run(shape.name, func(t *testing.T) {
+			r := run("r1", "team-a", courierv1alpha1.PhaseRunning, shape.annotations)
+			r.Status.Restarts = 2
+			r.Status.HeadSHA = "0123456789abcdef0123456789abcdef01234567"
+			r.Status.PhaseEnteredAt = &at
+			r.Status.ControlRequest = shape.control
+			r.Status.RetryRequest = shape.retry
+			r.Status.LastRetryRequestID = shape.lastRetryID
+			r.Status.LastControlRequestID = shape.lastControlID
+
+			detail := readapi.ProjectRunDetail(r, readapi.Options{Now: at.Time, StaleWindow: 15 * time.Minute})
+			wire, err := json.Marshal(detail)
+			if err != nil {
+				t.Fatalf("marshal projection: %v", err)
+			}
+			var decoded struct {
+				Phase          string `json:"phase"`
+				Restarts       int    `json:"restarts"`
+				HeadSHA        string `json:"headSHA"`
+				PhaseEnteredAt string `json:"phaseEnteredAt"`
+				ActionLineage  struct {
+					Retry    string `json:"retry"`
+					SoftStop string `json:"softStop"`
+				} `json:"actionLineage"`
+			}
+			if err := json.Unmarshal(wire, &decoded); err != nil {
+				t.Fatalf("decode projection: %v", err)
+			}
+			if decoded.ActionLineage.Retry == "" || decoded.ActionLineage.SoftStop == "" {
+				t.Fatalf("projected lineage = %+v, want both actions projected", decoded.ActionLineage)
+			}
+			for _, tc := range []struct {
+				action  string
+				lineage string
+			}{
+				{actionRetry, decoded.ActionLineage.Retry},
+				{actionSoftStop, decoded.ActionLineage.SoftStop},
+			} {
+				readSide := precondition.LineageToken(decoded.Phase, decoded.Restarts, decoded.HeadSHA, decoded.PhaseEnteredAt, tc.lineage)
+				apiSide := lineagePrecondition(r, tc.action)
+				if readSide != apiSide {
+					t.Fatalf("%s: read digest %q != API digest %q", tc.action, readSide, apiSide)
+				}
+			}
+		})
+	}
+}
+
+// TestDelayedDuplicateLineageVsLegacyWire pins which wire refuses the delayed
+// duplicate of a superseded request: the legacy attempt token keeps the
+// previous behavior, while the versioned lineage token refuses. The difference
+// is the lineage alone — the attempt state never moved in either case.
+func TestDelayedDuplicateLineageVsLegacyWire(t *testing.T) {
+	legacyRun := controlRun("team-a", "r1", map[string]string{courierv1alpha1.SoftStopAnnotation: "ss-b"}, nil)
+	legacySrv, _, legacyClient := newTestServer(t, []ctrlclient.Object{legacyRun}, serverOpts{defNS: "team-a"})
+	legacyResp := post(t, legacySrv, "/v1/runs/r1/soft-stop",
+		`{"requestId":"ss-a","precondition":"`+preconditionOf(t, legacyRun)+`"}`, testToken, "")
+	if legacyResp.Code != http.StatusAccepted {
+		t.Fatalf("legacy wire status = %d, want 202 (body %s)", legacyResp.Code, legacyResp.Body.String())
+	}
+	if v, _ := annotationOf(t, legacyClient, "team-a", "r1", courierv1alpha1.SoftStopAnnotation); v != "ss-a" {
+		t.Fatalf("legacy wire annotation = %q, want the previous behavior to re-arm ss-a", v)
+	}
+
+	versionedRun := controlRun("team-a", "r1", map[string]string{courierv1alpha1.SoftStopAnnotation: "ss-b"}, nil)
+	versionedSrv, _, versionedClient := newTestServer(t, []ctrlclient.Object{versionedRun}, serverOpts{defNS: "team-a"})
+	versionedResp := post(t, versionedSrv, "/v1/runs/r1/soft-stop",
+		`{"requestId":"ss-a","precondition":"`+staleLineagePrecondition(versionedRun, actionSoftStop)+`"}`, testToken, "")
+	if versionedResp.Code != http.StatusConflict {
+		t.Fatalf("versioned wire status = %d, want 409 (body %s)", versionedResp.Code, versionedResp.Body.String())
+	}
+	if got := bodyResult(t, versionedResp); got.Reason != reasonStaleTarget {
+		t.Fatalf("reason = %q, want stale-target", got.Reason)
+	}
+	if v, _ := annotationOf(t, versionedClient, "team-a", "r1", courierv1alpha1.SoftStopAnnotation); v != "ss-b" {
+		t.Fatalf("versioned wire annotation = %q, want the newer request ss-b left intact", v)
 	}
 }
 
