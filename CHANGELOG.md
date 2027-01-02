@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.33](https://github.com/misospace/courier/compare/v0.1.32...v0.1.33) (2027-01-02)
+
+
+### Bug Fixes
+
+* **dependencycache:** accept %21-encoded module escape character ([#1249](https://github.com/misospace/courier/issues/1249)) ([0a1b0f0](https://github.com/misospace/courier/commit/0a1b0f0b3a7050342f791b20118bd297a7b699f5))
+* **operatorapi:** bind action confirmations to request lineage ([#1204](https://github.com/misospace/courier/issues/1204)) ([7a0ab23](https://github.com/misospace/courier/commit/7a0ab2378c308c5d5a166df90471cd53c15d7822))
+
+
+### Documentation
+
+* qualify Kimi Code subscription capacity observation ([#986](https://github.com/misospace/courier/issues/986)) ([#1242](https://github.com/misospace/courier/issues/1242)) ([b2554a1](https://github.com/misospace/courier/commit/b2554a1de4aeeec15a4595fd50db204f52b8b580))
+
 ## [0.1.32](https://github.com/misospace/courier/compare/v0.1.31...v0.1.32) (2027-01-01)
 
 
