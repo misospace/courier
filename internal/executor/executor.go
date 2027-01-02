@@ -467,7 +467,10 @@ const remediationContract = "Work the review's findings one by one: resolve ever
 // selfReviewContract makes the coordinator read its own diff the way a
 // reviewer would and run the repository's own checks before publishing
 // (#1155): the cheapest review round is the one the coordinator prevents.
-const selfReviewContract = "Before you publish, read the whole diff the way a reviewer would — check it against the requirements, the repository's contribution policy, and the repository's own conventions, and leave out anything that does not belong to the change — then run the repository's own lint, build, and test commands and fix what they report."
+// The state-lifecycle question names the defect class the coordinator most
+// often misses: new state whose expiry, invalidation, deletion, or
+// double-counting path was never written.
+const selfReviewContract = "Before you publish, read the whole diff the way a reviewer would — check it against the requirements, the repository's contribution policy, and the repository's own conventions, and leave out anything that does not belong to the change — then run the repository's own lint, build, and test commands and fix what they report. For every new cached, discovered, or retained value, name what expires or invalidates it, check the expired path has a test, and check the deletion and double-count paths."
 
 // publicationContract names the run branch as the only place work may be
 // published, so a coordinator or delegate never opens or pushes work from a
