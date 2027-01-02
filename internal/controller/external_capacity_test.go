@@ -29,6 +29,55 @@ func (p slotAdmissionPosturer) SlotAvailability(capacityID string) (extcap.SlotA
 	return availability, ok
 }
 
+// reserverPosturer is an admissionPosturer that also records slot
+// reservations, so reservation lifecycle is testable without a registry.
+type reserverPosturer struct {
+	admissionPosturer
+	reserved map[string]bool
+}
+
+func (p *reserverPosturer) ReserveSlot(capacityID, reservationID string) error {
+	if p.reserved == nil {
+		p.reserved = map[string]bool{}
+	}
+	if p.reserved[capacityID+"/"+reservationID] {
+		return extcap.ErrDuplicateReservation
+	}
+	p.reserved[capacityID+"/"+reservationID] = true
+	return nil
+}
+
+func (p *reserverPosturer) ReleaseSlot(capacityID, reservationID string) error {
+	if !p.reserved[capacityID+"/"+reservationID] {
+		return extcap.ErrUnknownReservation
+	}
+	delete(p.reserved, capacityID+"/"+reservationID)
+	return nil
+}
+
+func TestReconcileSlotReservationFollowsPhase(t *testing.T) {
+	lane := admissionLane("local", 2)
+	lane.Spec.CapacityGroup = "pool-a"
+	client := admissionClient(t, lane, admissionRun("waiting", "local", courierv1alpha1.PhaseClaimed))
+	reconciler := admissionReconciler(client)
+	gate := &reserverPosturer{admissionPosturer: admissionPosturer{postures: map[string]extcap.Posture{"pool-a": {State: extcap.StateAvailable}}}}
+	reconciler.ExternalCapacity = gate
+
+	reconciler.reconcileSlotReservation(context.Background(), admissionRun("waiting", "local", courierv1alpha1.PhaseClaimed))
+	if !gate.reserved["pool-a/waiting"] {
+		t.Fatal("Claimed run holds no reservation, want reserved")
+	}
+	// Repeat reconcile is a no-op, not an error.
+	reconciler.reconcileSlotReservation(context.Background(), admissionRun("waiting", "local", courierv1alpha1.PhaseRunning))
+	if !gate.reserved["pool-a/waiting"] {
+		t.Fatal("Running run lost its reservation")
+	}
+	reconciler.reconcileSlotReservation(context.Background(), admissionRun("waiting", "local", courierv1alpha1.PhaseVerifying))
+	if gate.reserved["pool-a/waiting"] {
+		t.Fatal("Verifying run still holds its reservation, want released")
+	}
+}
+
 func TestExternalCapacityBlocksSlotCeiling(t *testing.T) {
 	available := extcap.Posture{State: extcap.StateAvailable, Reason: extcap.ReasonWithinThreshold}
 	gate := slotAdmissionPosturer{
