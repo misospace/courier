@@ -48,6 +48,14 @@ type GatewayPin struct {
 	Port int32
 }
 
+// LibDocsPin is the optional library-documentation egress slot for control:
+// every resolved IP literal and the port of the operator-configured libdocs
+// endpoint. Nil renders no libdocs egress.
+type LibDocsPin struct {
+	IPs  []string
+	Port int32
+}
+
 // SkillBundlesConfigKey is the key of the per-run skill bundle config
 // ConfigMap: the rendered config document the control pod resolves its
 // pinned skills against. It is the file name inside the config mount, so the
@@ -428,6 +436,21 @@ type BrokerPolicyDocument struct {
 	PublicationPolicy *courier.PublicationPolicy  `json:"publicationPolicy"`
 	Provider          forge.Projection            `json:"provider"`
 	InstallationToken *InstallationTokenSecretRef `json:"installationToken,omitempty"`
+}
+
+// LibDocsSecret renders the per-run copy of the deployment's
+// library-documentation API key (#1255), in the run's namespace. The
+// launcher copies the value from the deployment's key Secret; run GC
+// deletes the copy and never a shared source. Only trusted control mounts it.
+func LibDocsSecret(run *courier.CoderRun, key []byte, keyName string) (*corev1.Secret, error) {
+	if len(key) == 0 || strings.TrimSpace(keyName) == "" {
+		return nil, errors.New("topology: libdocs key copy requires a key value and key name")
+	}
+	return &corev1.Secret{
+		ObjectMeta: objectMeta(run, LibDocsSecretName(run.Name), ComponentCoordinator),
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{keyName: key},
+	}, nil
 }
 
 // GatewaySecret renders the per-run copy of the deployment's model-gateway
@@ -953,6 +976,16 @@ type ControlInputs struct {
 	// off without a model fails the render closed.
 	CompletionAdvisoryMode  string
 	CompletionAdvisoryModel string
+	// LibDocsURL and LibDocsSource carry the deployment's trusted
+	// library-documentation adapter (#1255): the fixed Context7 REST
+	// endpoint and its display name. LibDocsKeySecret/LibDocsKeyName
+	// name the per-run Secret copy holding the API key, mounted
+	// read-only as a file when set. All empty renders no libdocs
+	// environment and leaves the control pod on its disabled baseline.
+	LibDocsURL       string
+	LibDocsSource    string
+	LibDocsKeySecret string
+	LibDocsKeyName   string
 }
 
 // ControlPod renders the trusted control pod. Its container is named
@@ -1078,6 +1111,32 @@ func ControlPod(run *courier.CoderRun, in ControlInputs) (*corev1.Pod, error) {
 		)
 	default:
 		return nil, fmt.Errorf("topology: control pod renders an unknown completion advisory mode %q", in.CompletionAdvisoryMode)
+	}
+	// The trusted library-documentation adapter (#1255): the fixed
+	// endpoint and source render only when the deployment configured a
+	// URL; the API key, when configured, mounts read-only as a file like
+	// the gateway key. Without a URL nothing renders and the adapter
+	// stays disabled.
+	if strings.TrimSpace(in.LibDocsURL) != "" {
+		env = append(env, corev1.EnvVar{Name: EnvLibDocsURL, Value: strings.TrimSpace(in.LibDocsURL)})
+		if strings.TrimSpace(in.LibDocsSource) != "" {
+			env = append(env, corev1.EnvVar{Name: EnvLibDocsSource, Value: strings.TrimSpace(in.LibDocsSource)})
+		}
+		if strings.TrimSpace(in.LibDocsKeySecret) != "" {
+			keyName := strings.TrimSpace(in.LibDocsKeyName)
+			if keyName == "" {
+				keyName = "key"
+			}
+			volumes = append(volumes, corev1.Volume{
+				Name: "libdocs-key",
+				VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+					SecretName: strings.TrimSpace(in.LibDocsKeySecret),
+					Items:      []corev1.KeyToPath{{Key: keyName, Path: "key"}},
+				}},
+			})
+			mounts = append(mounts, corev1.VolumeMount{Name: "libdocs-key", MountPath: "/var/run/courier/libdocs", ReadOnly: true})
+			env = append(env, corev1.EnvVar{Name: EnvLibDocsKeyFile, Value: controlLibDocsKeyPath})
+		}
 	}
 	for _, runEnv := range executor.RunContextEnvironment(in.Run) {
 		env = append(env, corev1.EnvVar{Name: runEnv.Name, Value: runEnv.Value})

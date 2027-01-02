@@ -19,7 +19,10 @@ import (
 //     its worker, cluster DNS, the optional model-gateway slot, and — when
 //     the dependency cache is pinned — the cache's ClusterIP as an IP
 //     literal on the cache port, so the rebase pre-flight's bounded Go build
-//     check can resolve modules without any other egress.
+//     check can resolve modules without any other egress. When the libdocs
+//     endpoint is pinned, egress to that endpoint's IP literal on its port
+//     only, so the trusted fetcher can reach its fixed endpoint and nothing
+//     else new.
 //   - broker: ingress only from the run's control pod on its two TLS ports;
 //     egress to cluster DNS and TCP 443 (the API server and the configured
 //     forge/git endpoints). The broker is trusted code that pins destinations
@@ -33,7 +36,7 @@ import (
 //     broker pod.
 //
 // Policies are applied before any workload pod is created.
-func NetworkPolicies(run *courier.CoderRun, cache *CachePin, gateway *GatewayPin) []*networkingv1.NetworkPolicy {
+func NetworkPolicies(run *courier.CoderRun, cache *CachePin, gateway *GatewayPin, libdocs *LibDocsPin) []*networkingv1.NetworkPolicy {
 	protocolTCP := corev1.ProtocolTCP
 	protocolUDP := corev1.ProtocolUDP
 	dnsPort := intstr.FromInt32(53)
@@ -120,6 +123,23 @@ func NetworkPolicies(run *courier.CoderRun, cache *CachePin, gateway *GatewayPin
 			Ports: []networkingv1.NetworkPolicyPort{{
 				Protocol: &protocolTCP,
 				Port:     intOr(cache.Port),
+			}},
+		})
+	}
+	if libdocs != nil && len(libdocs.IPs) > 0 && libdocs.Port > 0 {
+		var peers []networkingv1.NetworkPolicyPeer
+		for _, ip := range libdocs.IPs {
+			cidr := ip + "/32"
+			if isIPv6(ip) {
+				cidr = ip + "/128"
+			}
+			peers = append(peers, networkingv1.NetworkPolicyPeer{IPBlock: &networkingv1.IPBlock{CIDR: cidr}})
+		}
+		egress = append(egress, networkingv1.NetworkPolicyEgressRule{
+			To: peers,
+			Ports: []networkingv1.NetworkPolicyPort{{
+				Protocol: &protocolTCP,
+				Port:     intOr(libdocs.Port),
 			}},
 		})
 	}

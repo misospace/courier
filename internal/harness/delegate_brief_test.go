@@ -44,7 +44,7 @@ func TestDelegateBriefFramingIsSelfContained(t *testing.T) {
 	// The delegate tool description must carry the handoff contract and the
 	// no-grant guarantee so a coordinator reading only the schema complies.
 	var delegate *ToolDef
-	tools := coordinatorToolsFor(nil, nil)
+	tools := coordinatorToolsFor(nil, nil, nil)
 	for i := range tools {
 		if tools[i].Name == toolDelegate {
 			delegate = &tools[i]

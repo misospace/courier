@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -432,7 +433,8 @@ func decodeAdmissionRequest(r *http.Request) (AdmissionRequest, error) {
 		}
 		return AdmissionRequest{}, errors.New("contribution admission requires exactly one JSON object with the expected fields")
 	}
-	if dec.More() {
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
 		return AdmissionRequest{}, errors.New("contribution admission requires exactly one JSON object with the expected fields")
 	}
 	return req, nil

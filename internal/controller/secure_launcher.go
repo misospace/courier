@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -304,6 +306,10 @@ func (s *SecureControl) LaunchSecure(ctx context.Context, run *courier.CoderRun)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
+		libDocsPerRunSecret, libDocsKeyName, err := s.libDocsKeyConfig(ctx, run)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
 		// The control pod's bounded Go build check resolves modules through
 		// the same pinned dependency cache the worker carries; an unmaterializable
 		// pin fails the launch rather than rendering a control pod whose check
@@ -332,6 +338,13 @@ func (s *SecureControl) LaunchSecure(ctx context.Context, run *courier.CoderRun)
 			// the zero pair is the disabled baseline.
 			CompletionAdvisoryMode:  s.Config.CompletionAdvisoryMode,
 			CompletionAdvisoryModel: s.Config.CompletionAdvisoryModel,
+			// The trusted library-documentation adapter (#1255):
+			// rendered only when the deployment configured an endpoint;
+			// the zero set is the disabled baseline.
+			LibDocsURL:       s.Config.LibDocsURL,
+			LibDocsSource:    s.Config.LibDocsSource,
+			LibDocsKeySecret: libDocsPerRunSecret,
+			LibDocsKeyName:   libDocsKeyName,
 		})
 		if err != nil {
 			return ctrl.Result{}, err
@@ -616,6 +629,46 @@ func (s *SecureControl) ensureGatewayKeyCopy(ctx context.Context, run *courier.C
 		return fmt.Errorf("secure topology: create gateway key copy: %w", err)
 	}
 	return nil
+}
+
+// libDocsKeyConfig resolves the deployment's library-documentation API
+// key (#1255) for one run: it copies the key into a per-run Secret only
+// trusted control mounts and returns that Secret's name and the key's
+// name. An unconfigured URL or key Secret resolves nothing.
+func (s *SecureControl) libDocsKeyConfig(ctx context.Context, run *courier.CoderRun) (secretName, keyName string, err error) {
+	if strings.TrimSpace(s.Config.LibDocsURL) == "" || strings.TrimSpace(s.Config.LibDocsKeySecret) == "" {
+		return "", "", nil
+	}
+	keyName = strings.TrimSpace(s.Config.LibDocsKeyName)
+	if keyName == "" {
+		keyName = "key"
+	}
+	existing := &corev1.Secret{}
+	if err := s.reader().Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: topology.LibDocsSecretName(run.Name)}, existing); err == nil {
+		return topology.LibDocsSecretName(run.Name), keyName, nil
+	} else if !apierrors.IsNotFound(err) {
+		return "", "", fmt.Errorf("secure topology: read libdocs key copy: %w", err)
+	}
+	parts := strings.SplitN(s.Config.LibDocsKeySecret, "/", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", fmt.Errorf("secure topology: --libdocs-key-secret must be namespace/name, got %q", s.Config.LibDocsKeySecret)
+	}
+	source := &corev1.Secret{}
+	if err := s.reader().Get(ctx, types.NamespacedName{Namespace: parts[0], Name: parts[1]}, source); err != nil {
+		return "", "", fmt.Errorf("secure topology: read libdocs key Secret %s: %w", s.Config.LibDocsKeySecret, err)
+	}
+	value, ok := source.Data[keyName]
+	if !ok || len(value) == 0 {
+		return "", "", fmt.Errorf("libdocs key Secret %s has no %q key", s.Config.LibDocsKeySecret, keyName)
+	}
+	secret, err := topology.LibDocsSecret(run, value, keyName)
+	if err != nil {
+		return "", "", err
+	}
+	if err := s.Client.Create(ctx, secret); err != nil && !apierrors.IsAlreadyExists(err) {
+		return "", "", fmt.Errorf("secure topology: create libdocs key copy: %w", err)
+	}
+	return topology.LibDocsSecretName(run.Name), keyName, nil
 }
 
 // ObserveTopology applies the secure topology's operator-owned observation:
@@ -1001,6 +1054,7 @@ func (s *SecureControl) Revoke(ctx context.Context, run *courier.CoderRun) (bool
 		secretObject(namespace, topology.PolicySecretName(runName)),
 		secretObject(namespace, topology.CredentialsSecretName(runName)),
 		secretObject(namespace, topology.GatewaySecretName(runName)),
+		secretObject(namespace, topology.LibDocsSecretName(runName)),
 		// The materialized skill material is per-run content: the config
 		// the control pod resolved its pins against, and one content
 		// ConfigMap per pinned bundle. The bundle names come from the
@@ -1023,7 +1077,7 @@ func (s *SecureControl) Revoke(ctx context.Context, run *courier.CoderRun) (bool
 			return false, err
 		}
 	}
-	for _, policy := range topology.NetworkPolicies(run, nil, nil) {
+	for _, policy := range topology.NetworkPolicies(run, nil, nil, nil) {
 		if err := s.Client.Delete(ctx, policy); client.IgnoreNotFound(err) != nil {
 			return false, err
 		}
@@ -1074,7 +1128,7 @@ func (s *SecureControl) provisionStatic(ctx context.Context, run *courier.CoderR
 	if err := s.ensureObject(ctx, topology.BrokerTokenReviewBinding(run, s.tokenReviewClusterRole())); err != nil {
 		return err
 	}
-	for _, policy := range topology.NetworkPolicies(run, s.cachePointer(ctx), s.gatewayPointer()) {
+	for _, policy := range topology.NetworkPolicies(run, s.cachePointer(ctx), s.gatewayPointer(), s.libdocsPointer(ctx)) {
 		if err := s.ensureNetworkPolicy(ctx, policy); err != nil {
 			return err
 		}
@@ -1110,6 +1164,51 @@ func (s *SecureControl) gatewayPointer() *topology.GatewayPin {
 		return nil
 	}
 	return &topology.GatewayPin{CIDR: s.Config.GatewayCIDR, Port: s.Config.GatewayPort}
+}
+
+// libdocsPointer pins the configured libdocs endpoint to one IP literal and
+// port for the control egress policy, resolved on every provision pass so a
+// moved endpoint converges like the cache pin. Resolution failure fails
+// closed: no libdocs egress, and lookups report unavailable.
+func (s *SecureControl) libdocsPointer(ctx context.Context) *topology.LibDocsPin {
+	raw := strings.TrimSpace(s.Config.LibDocsURL)
+	if raw == "" {
+		return nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.ForceQuery {
+		return nil
+	}
+	port := int32(443)
+	if parsed.Scheme == "http" {
+		port = 80
+	}
+	if parsed.Port() != "" {
+		n, err := strconv.Atoi(parsed.Port())
+		if err != nil || n < 1 || n > 65535 {
+			return nil
+		}
+		port = int32(n)
+	}
+	host := parsed.Hostname()
+	if ip := net.ParseIP(host); ip != nil {
+		return &topology.LibDocsPin{IPs: []string{ip.String()}, Port: port}
+	}
+	resolveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(resolveCtx, host)
+	if err != nil || len(addrs) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var ips []string
+	for _, addr := range addrs {
+		if !seen[addr.IP.String()] {
+			seen[addr.IP.String()] = true
+			ips = append(ips, addr.IP.String())
+		}
+	}
+	return &topology.LibDocsPin{IPs: ips, Port: port}
 }
 
 func (s *SecureControl) ensureBrokerTLS(ctx context.Context, run *courier.CoderRun) error {

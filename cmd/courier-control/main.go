@@ -22,6 +22,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -236,6 +237,21 @@ func runArgs(args []string) error {
 		runUID:     identity.runUID,
 	})
 
+	// The trusted library-documentation adapter (#1255): a fixed
+	// endpoint from operator configuration, disabled when unset.
+	var libdocsKey string
+	if os.Getenv(topology.EnvLibDocsURL) != "" {
+		libdocsKey = libDocsKey(os.Getenv(topology.EnvLibDocsKeyFile))
+	}
+	libdocs, err := harness.ParseLibDocsConfig(
+		os.Getenv(topology.EnvLibDocsURL),
+		os.Getenv(topology.EnvLibDocsSource),
+		libdocsKey,
+	)
+	if err != nil {
+		return fmt.Errorf("courier-control: libdocs configuration: %w", err)
+	}
+
 	// The deployment's advisory independent completion check (#935): the
 	// mode and decision model rendered into this pod's environment. An
 	// unparseable or contradictory declaration is operator configuration
@@ -302,6 +318,7 @@ func runArgs(args []string) error {
 		tally:        modelTally,
 		budgetInputs: budgetInputs,
 		probeTimeout: probeTimeout,
+		libdocs:      libdocs,
 	})
 	if err != nil {
 		// A skill-load failure is operator-authored run configuration that
@@ -408,6 +425,11 @@ func runArgs(args []string) error {
 			invocation: invocation,
 		},
 		Skills: work.skills,
+		// The trusted library-documentation adapter (#1255): nil or
+		// disabled is the unchanged baseline; an enabled config wires
+		// the fixed-endpoint fetcher into the coordinator and, through
+		// prepareModelWork, into the model-surface assembly.
+		LibDocs: work.libdocs,
 		// The deployment's advisory independent completion check (#935):
 		// nil or mode off is the disabled baseline; observe and act wire
 		// the bounded judge through the same gateway, and the check's one
@@ -456,6 +478,7 @@ type modelWorkDeps struct {
 	tally        *harness.ModelTelemetry
 	budgetInputs map[string]harness.ContextBudgetInput
 	probeTimeout time.Duration
+	libdocs      *harness.LibDocsConfig
 }
 
 // modelWork is the prepared pre-model state the coordinator loop consumes:
@@ -466,6 +489,7 @@ type modelWork struct {
 	skills  *harness.SkillSet
 	engine  *harness.PublicationEngine
 	surface *harness.ModelSurface
+	libdocs *harness.LibDocsConfig
 }
 
 // gateFailure is a capability gate that will not pass: the reason it stopped,
@@ -547,6 +571,7 @@ func prepareModelWork(deps modelWorkDeps) (*modelWork, *gateFailure, error) {
 		CriteriaJSON:     deps.invocation.Criteria,
 		Mode:             deps.invocation.Mode,
 		Escalation:       deps.invocation.Escalation,
+		LibDocs:          deps.libdocs != nil && deps.libdocs.Enabled,
 	})
 	if err != nil {
 		emitModelTelemetry(deps.emitter, deps.invocation, deps.identity.runUID, deps.tally.Summary(), "")
@@ -610,7 +635,7 @@ func prepareModelWork(deps modelWorkDeps) (*modelWork, *gateFailure, error) {
 			// resource-availability condition, not a human decision: a
 			// blocked-external ending so the source re-offers the work once
 			// capacity returns (#320). The caller declares it.
-			work := &modelWork{caps: caps, skills: skillSet, engine: engine, surface: surface}
+			work := &modelWork{caps: caps, skills: skillSet, engine: engine, surface: surface, libdocs: deps.libdocs}
 			if exhaustedGate(err) {
 				return work, &gateFailure{reason: reason, caps: caps, exhausted: true}, nil
 			}
@@ -619,13 +644,13 @@ func prepareModelWork(deps modelWorkDeps) (*modelWork, *gateFailure, error) {
 		fmt.Printf("transient capability failure, re-probing: %s\n", reason)
 		select {
 		case <-deps.ctx.Done():
-			return &modelWork{caps: caps, skills: skillSet, engine: engine, surface: surface},
+			return &modelWork{caps: caps, skills: skillSet, engine: engine, surface: surface, libdocs: deps.libdocs},
 				&gateFailure{reason: reason, caps: caps}, nil
 		case <-time.After(probeRetryDelay):
 		}
 	}
 	fmt.Printf("capability health: %s\n", mustJSON(caps))
-	return &modelWork{caps: caps, skills: skillSet, engine: engine, surface: surface}, nil, nil
+	return &modelWork{caps: caps, skills: skillSet, engine: engine, surface: surface, libdocs: deps.libdocs}, nil, nil
 }
 
 // classifyGateFailure decides, for a harness.Gate failure, the reason the
@@ -1604,6 +1629,22 @@ func gatewayKey(keyFile string) string {
 		os.Exit(1)
 	}
 	return string(key)
+}
+
+// libDocsKey reads the projected library-documentation API key (#1255).
+// An unconfigured key file means the endpoint accepts unauthenticated
+// callers; a configured-but-unreadable key is a hard configuration error,
+// mirroring gatewayKey.
+func libDocsKey(keyFile string) string {
+	if keyFile == "" {
+		return ""
+	}
+	key, err := os.ReadFile(keyFile)
+	if err != nil || len(key) == 0 {
+		fmt.Fprintf(os.Stderr, "courier-control: projected libdocs key is missing\n")
+		os.Exit(1)
+	}
+	return strings.TrimSpace(string(key))
 }
 
 // probeModel performs one cheap completion probe for a role binding and

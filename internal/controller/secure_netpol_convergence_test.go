@@ -88,7 +88,7 @@ func TestLaunchSecureConvergesDriftedNetworkPolicy(t *testing.T) {
 			p.Spec.Ingress = nil
 		},
 	}
-	for _, rendered := range topology.NetworkPolicies(run, nil, nil) {
+	for _, rendered := range topology.NetworkPolicies(run, nil, nil, nil) {
 		drift, ok := drifted[rendered.Name]
 		if !ok {
 			continue
@@ -101,7 +101,7 @@ func TestLaunchSecureConvergesDriftedNetworkPolicy(t *testing.T) {
 		}
 	}
 	seeded := map[string]types.UID{}
-	for _, rendered := range topology.NetworkPolicies(run, nil, nil) {
+	for _, rendered := range topology.NetworkPolicies(run, nil, nil, nil) {
 		if _, ok := drifted[rendered.Name]; !ok {
 			continue
 		}
@@ -121,7 +121,7 @@ func TestLaunchSecureConvergesDriftedNetworkPolicy(t *testing.T) {
 	if len(counter.deletes) != 0 {
 		t.Fatalf("convergence must update in place, never delete: %v", counter.deletes)
 	}
-	for _, rendered := range topology.NetworkPolicies(run, nil, nil) {
+	for _, rendered := range topology.NetworkPolicies(run, nil, nil, nil) {
 		if _, ok := drifted[rendered.Name]; !ok {
 			continue
 		}
@@ -185,7 +185,7 @@ func TestLaunchSecureLeavesMatchingNetworkPolicy(t *testing.T) {
 	ctx := context.Background()
 	run := netpolTestRun("matching-netpol")
 	control, c := secureControl(t)
-	for _, rendered := range topology.NetworkPolicies(run, nil, nil) {
+	for _, rendered := range topology.NetworkPolicies(run, nil, nil, nil) {
 		if err := c.Create(ctx, rendered); err != nil {
 			t.Fatalf("seed policy %s: %v", rendered.Name, err)
 		}
