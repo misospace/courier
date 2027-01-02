@@ -411,7 +411,7 @@ func TestSkillIndexSurvivesContextCompaction(t *testing.T) {
 		Worker:    delegator,
 		Snapshot:  snapshotProvider("snap-tip"),
 		ContextBudgets: map[string]ContextBudgetInput{
-			RoleCoordinator: {Role: RoleCoordinator, DeclaredMaxInputTokens: 2600, ProbedMaxInputTokens: 2600},
+			RoleCoordinator: {Role: RoleCoordinator, DeclaredMaxInputTokens: 3200, ProbedMaxInputTokens: 3200},
 		},
 		Compactions: sink,
 		Skills:      testSkillSet(t),

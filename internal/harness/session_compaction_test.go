@@ -477,10 +477,10 @@ func TestRunFailsClosedWhenCompactionCannotFit(t *testing.T) {
 // tool result is a few dozen tokens — only that combination puts a scripted
 // run's growth across the compact point.
 func TestRunCompactsAcrossItsTurnsAndReportsTelemetry(t *testing.T) {
-	// Effective limit 2300, compact point 1725. The pinned goal plus harness
-	// framing is ~545 tokens, the coordinator toolset ~756, and each turn
-	// ~215, so an early boundary crosses the point with older turns still
-	// digestible.
+	// Effective limit 2900, compact point 2175. The pinned goal plus harness
+	// framing is ~545 tokens, the coordinator toolset ~756, the first shell
+	// result carries the workspace report, and each turn is ~215, so an
+	// early boundary crosses the point with older turns still digestible.
 	turn := strings.Repeat("reasoning about the workspace. ", 25)
 	script := make([]gatewayResponse, 0, 6)
 	for i := 0; i < 5; i++ {
@@ -506,7 +506,7 @@ func TestRunCompactsAcrossItsTurnsAndReportsTelemetry(t *testing.T) {
 		Worker:    delegator,
 		Snapshot:  snapshotProvider("snap-tip"),
 		ContextBudgets: map[string]ContextBudgetInput{
-			RoleCoordinator: {Role: RoleCoordinator, DeclaredMaxInputTokens: 2300, ProbedMaxInputTokens: 2300},
+			RoleCoordinator: {Role: RoleCoordinator, DeclaredMaxInputTokens: 2900, ProbedMaxInputTokens: 2900},
 		},
 		Compactions: sink,
 	})
@@ -662,7 +662,7 @@ func TestRunBriefCompactsAndCarriesSettledState(t *testing.T) {
 		Transport: gateway,
 		Bindings:  testBindings(),
 		ContextBudgets: map[string]ContextBudgetInput{
-			"coder": {Role: "coder", DeclaredMaxInputTokens: 1000, ProbedMaxInputTokens: 1000},
+			"coder": {Role: "coder", DeclaredMaxInputTokens: 1300, ProbedMaxInputTokens: 1300},
 		},
 		Compactions: sink,
 	})
@@ -758,7 +758,7 @@ func TestRunCompactionNeverOrphansToolResults(t *testing.T) {
 		Worker:    delegator,
 		Snapshot:  snapshotProvider("snap-tip"),
 		ContextBudgets: map[string]ContextBudgetInput{
-			RoleCoordinator: {Role: RoleCoordinator, DeclaredMaxInputTokens: 2300, ProbedMaxInputTokens: 2300},
+			RoleCoordinator: {Role: RoleCoordinator, DeclaredMaxInputTokens: 2900, ProbedMaxInputTokens: 2900},
 		},
 		Compactions: sink,
 	})

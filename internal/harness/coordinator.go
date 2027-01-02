@@ -70,6 +70,20 @@ type Coordinator struct {
 	// generation describes a workspace that no longer exists once any later
 	// materialization has run.
 	snapshotGen uint64
+	// workspaceContractState is the contract state at the last successful
+	// materialization; the zero value means none has been observed yet.
+	workspaceContractState devenv.State
+	// workerWorkspacePath is the configured fixed worker workspace root
+	// (#1254); empty when the build never configured one.
+	workerWorkspacePath string
+
+	lastBootstrapMu  sync.Mutex
+	lastBootstrap    BootstrapReceipt
+	lastBootstrapSet bool
+
+	// workspaceReportShown marks one-time coordinator delivery of the
+	// workspace report; the pump is serial, so no lock is needed.
+	workspaceReportShown bool
 
 	publisher Publisher
 	// mode is the run's mode, recorded when the run starts: the delegation
@@ -289,11 +303,18 @@ type CoordinatorConfig struct {
 	Transport ModelTransport
 	Bindings  Bindings
 	Worker    *Delegator
-	Snapshot  SnapshotProvider
-	Forge     ForgeOps
-	Publisher Publisher
-	Activity  ActivitySink
-	Status    *StatusReporter
+	// WorkerWorkspacePath is the untrusted worker's fixed workspace root
+	// (#1254): the directory the worker runs every task in, provisioned into
+	// the worker pod at creation. The workspace report names it for every
+	// role so the workspace fact is not omitted; a build that never
+	// configures it reports the path as unknown to control rather than
+	// inventing one.
+	WorkerWorkspacePath string
+	Snapshot            SnapshotProvider
+	Forge               ForgeOps
+	Publisher           Publisher
+	Activity            ActivitySink
+	Status              *StatusReporter
 	// Control optionally serves the operator soft-stop path (#238): the
 	// broker-sourced control request, its durable acknowledgement through
 	// the status reporter, the stop latch, and the injected control turn.
@@ -433,6 +454,7 @@ func NewCoordinator(config CoordinatorConfig) (*Coordinator, error) {
 		worker:                  config.Worker,
 		forge:                   config.Forge,
 		snapshot:                config.Snapshot,
+		workerWorkspacePath:     config.WorkerWorkspacePath,
 		publisher:               config.Publisher,
 		activity:                config.Activity,
 		budgets:                 budgets,
@@ -2365,6 +2387,10 @@ func (c *Coordinator) runShell(ctx context.Context, call ToolCall, briefID strin
 		result.Content = noticeSnapshotUnavailable
 		return result
 	}
+	reportPrefix := ""
+	if briefID == "control" {
+		reportPrefix = c.takeWorkspaceReportPrefix()
+	}
 	// Only model-influenced tasks carry the applied bootstrap environment
 	// delta (#414): fixed control scripts (unpack, pack) run under the
 	// worker's own environment.
@@ -2373,7 +2399,7 @@ func (c *Coordinator) runShell(ctx context.Context, call ToolCall, briefID strin
 	workerResult, err := c.dispatchAndAwait(ctx, newOpID("shell", briefID), briefID, task)
 	if err != nil {
 		result.IsError = true
-		result.Content = safeToolError(err)
+		result.Content = reportPrefix + safeToolError(err)
 		return result
 	}
 	// A completed control shell run is fresh evidence against the exact
@@ -2399,7 +2425,9 @@ func (c *Coordinator) runShell(ctx context.Context, call ToolCall, briefID strin
 	if briefID == "control" && completedRun(workerResult.Status, workerResult.ExitCode) {
 		c.checks.invalidate(checkStateKey(args.Command, tip))
 	}
-	return workerResultToTool(workerResult, result)
+	result = workerResultToTool(workerResult, result)
+	result.Content = reportPrefix + result.Content
+	return result
 }
 
 // runDelegate registers and runs one brief on a sub-agent session, then
@@ -2645,6 +2673,7 @@ func (c *Coordinator) runBrief(ctx context.Context, brief Brief) (summary string
 	// index with it (#659), and the brief itself is the user task turn the
 	// model answers.
 	session.Pin(Message{Role: "system", Content: subagentFraming})
+	session.Pin(Message{Role: "system", Content: c.workspaceReport(brief.Role, c.subagentTools())})
 	// Delegated roles load the same pinned skills through the same trusted
 	// tool (#659): the index is identical to the coordinator's, so a brief
 	// that needs a skill does not depend on the coordinator's transcript.
@@ -3210,6 +3239,7 @@ func (c *Coordinator) materializeSnapshot(ctx context.Context, briefID string, s
 	}
 	c.snapshotReady = true
 	c.snapshotTip = snap.Tip
+	c.workspaceContractState = snap.ContractState
 	c.snapshotGen++
 	return nil
 }
@@ -3241,10 +3271,25 @@ var bootstrapBound = devenv.DefaultBound
 // through the optional sink. Best-effort, like the compaction precedent:
 // no sink records nothing, and emission never changes the run's outcome.
 func (c *Coordinator) recordBootstrapReceipt(receipt BootstrapReceipt) {
+	c.lastBootstrapMu.Lock()
+	c.lastBootstrap = receipt
+	c.lastBootstrapSet = true
+	c.lastBootstrapMu.Unlock()
 	if c.bootstrapReceipts == nil {
 		return
 	}
 	c.bootstrapReceipts.BootstrapRecorded(receipt)
+}
+
+// takeWorkspaceReportPrefix renders the one-time coordinator workspace
+// report and marks it shown, so the first successful materialization wins
+// even when its dispatch then fails.
+func (c *Coordinator) takeWorkspaceReportPrefix() string {
+	if c.workspaceReportShown {
+		return ""
+	}
+	c.workspaceReportShown = true
+	return c.workspaceReport(RoleCoordinator, c.coordinatorTools()) + "\n---\n"
 }
 
 // bootstrapElapsedMs renders one stage's wall time as receipt milliseconds.

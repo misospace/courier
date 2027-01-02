@@ -281,6 +281,7 @@ func TestBootstrapAndEnvCaptureScripts(t *testing.T) {
 		"cd \"$src\"",
 		"mise run bootstrap",
 		"courier-mise-path=",
+		"mise ls --current --installed --local --no-header",
 		// The hermetic toolchain wiring (#797) runs before mise resolves
 		// tools, and the diagnostics report what it wired.
 		`toolchain="${COURIER_MISE_TOOLCHAIN_DIR:-` + DefaultToolchainDir + `}"`,
@@ -309,7 +310,7 @@ func TestBootstrapAndEnvCaptureScripts(t *testing.T) {
 	// repository-local bin/ transfer (#446 review) runs only after a
 	// successful bootstrap and before the trap deletes the materialization.
 	if strings.Count(bootstrap, "courier_diag || true") != 1 ||
-		!strings.Contains(bootstrap, `trap 'rc=$?; rm -rf "$src" "$archive" "$cache_tmp" || true; courier_diag || true; exit "$rc"' EXIT`) ||
+		!strings.Contains(bootstrap, `trap 'rc=$?; courier_diag || true; rm -rf "$src" "$archive" "$cache_tmp" || true; exit "$rc"' EXIT`) ||
 		!strings.Contains(bootstrap, "mise run bootstrap\nif [ -d \"$src/bin\" ]; then\n  mkdir -p \"$workspace/bin\"\n  cp -a \"$src/bin/.\" \"$workspace/bin/\"\nfi\n") ||
 		!strings.HasSuffix(bootstrap, "fi\n") {
 		t.Errorf("BootstrapScript = %q, want a single terminal EXIT-trap emission, and a post-bootstrap bin/ transfer as the final statement", bootstrap)
@@ -439,6 +440,51 @@ func TestParseBootstrapDiagnostics(t *testing.T) {
 	if got := ParseBootstrapDiagnostics(spoofed); !reflect.DeepEqual(got, wantTrusted) {
 		t.Errorf("spoofed diagnostics = %v, want the trusted terminal values %v", got, wantTrusted)
 	}
+
+	// Tools are deduped by name (first occurrence wins) and sorted by name.
+	if got, want := ParseBootstrapDiagnostics("courier-mise-tools=helm@4.3.3, go@1.27.5, go@1.0.0\n"), map[string]string{"courier-mise-tools": "go@1.27.5, helm@4.3.3"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("tools diagnostics = %v, want %v", got, want)
+	}
+	// A later valid tools line replaces an earlier one; a later invalid
+	// line clears an earlier valid one: the trusted terminal emission is
+	// authoritative for tools.
+	if got := ParseBootstrapDiagnostics("courier-mise-tools=evil@0.0.0\ncourier-mise-tools=go@1.27.5\n"); got["courier-mise-tools"] != "go@1.27.5" {
+		t.Errorf("later valid tools line = %v, want go@1.27.5", got)
+	}
+	if _, ok := ParseBootstrapDiagnostics("courier-mise-tools=go@1.27.5\ncourier-mise-tools=bad!\n")["courier-mise-tools"]; ok {
+		t.Errorf("later invalid tools line did not clear earlier valid one")
+	}
+	if _, ok := ParseBootstrapDiagnostics("courier-mise-tools=go@1.27.5\ncourier-mise-tools=\n")["courier-mise-tools"]; ok {
+		t.Errorf("empty terminal tools line did not clear earlier valid one")
+	}
+	// Scoped names split at the last "@": deduped and sorted by the
+	// scoped name, first occurrence wins.
+	if got, want := ParseBootstrapDiagnostics("courier-mise-tools=npm:@biomejs/biome@1.2.3, go@1.27.5, npm:@biomejs/biome@9.9.9, helm@4.3.3\n"), map[string]string{"courier-mise-tools": "go@1.27.5, helm@4.3.3, npm:@biomejs/biome@1.2.3"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("scoped tools diagnostics = %v, want %v", got, want)
+	}
+	if got := ParseBootstrapDiagnostics("courier-mise-tools=go@1@2\n"); got["courier-mise-tools"] != "go@1@2" {
+		t.Errorf("go@1@2 tools diagnostic = %v, want go@1@2 (name go@1, version 2)", got)
+	}
+	// Any malformed entry drops the whole tools diagnostic.
+	for _, bad := range []string{"go@1.27.5, bad!", "go@@", "@1.0", "@1.27.5", "go@", "go@1.27.5, helm", "go @1.27.5", "go@1/2", "go@1:2", "go@1~2"} {
+		if got := ParseBootstrapDiagnostics("courier-mise-tools=" + bad + "\n"); len(got) != 0 {
+			t.Errorf("malformed tools value %q parsed = %v, want dropped", bad, got)
+		}
+	}
+	// Over the tools bound the value is dropped; exactly at it is kept.
+	if got := ParseBootstrapDiagnostics("courier-mise-tools=" + strings.Repeat("go@1.27.5, ", 200) + "\n"); len(got) != 0 {
+		t.Errorf("overlong tools value parsed = %v, want dropped", got)
+	}
+	if got := ParseBootstrapDiagnostics("courier-mise-tools=go@" + strings.Repeat("1", 2045) + "\n"); len(got) != 1 {
+		t.Errorf("tools value at the bound parsed = %v, want kept", got)
+	}
+	// Non-ASCII tools values are dropped.
+	if got := ParseBootstrapDiagnostics("courier-mise-tools=g\u00f6@1.27.5\n"); len(got) != 0 {
+		t.Errorf("non-ASCII tools value parsed = %v, want dropped", got)
+	}
+	if got := ParseBootstrapDiagnostics("courier-mise-tools=\n"); len(got) != 0 {
+		t.Errorf("empty tools value parsed = %v, want dropped", got)
+	}
 }
 
 func equalStrings(a, b []string) bool {
@@ -517,6 +563,7 @@ func miseStandIn(t *testing.T, dir, envPayload string) string {
 	script := "#!/bin/sh\n" +
 		"case \"$1\" in\n" +
 		"  --version) printf 'mise 2024.10.29 (stand-in)\\n' ;;\n" +
+		"  ls) printf 'go 1.27.5 /some/config.toml 1.27.5\\nhelm 4.3.3 /some/config.toml 4.3.3\\n' ;;\n" +
 		"  run) printf 'bootstrap-ran\\n' ;;\n" +
 		"  x) printf 'MISE_STANDIN=active\\000MISE_STANDIN_TWO=2\\000" + envPayload + "' ;;\n" +
 		"  *) printf 'unexpected mise invocation: %s\\n' \"$*\" >&2; exit 64 ;;\n" +
@@ -627,6 +674,7 @@ func offlineEchoStandIn(t *testing.T, dir string) string {
 		"}\n" +
 		"case \"$1\" in\n" +
 		"  --version) printf 'mise 2024.10.29 (stand-in)\\n' ;;\n" +
+		"  ls) : ;;\n" +
 		"  run) printf 'offline=%s\\n' \"${MISE_OFFLINE:-unset}\"; printf 'data=%s\\n' \"${MISE_DATA_DIR:-unset}\"; \\\n" +
 		"    if [ -n \"${MISE_DATA_DIR:-}\" ] && [ -d \"$MISE_DATA_DIR\" ]; then \\\n" +
 		"      for entry in \"$MISE_DATA_DIR\"/*; do \\\n" +
@@ -684,6 +732,15 @@ func TestScriptsExecuteForReal(t *testing.T) {
 		// the diag lines follow it in the captured tail.
 		if idx := strings.LastIndex(stdout, "courier-mise-path="); idx != -1 && idx < strings.Index(stdout, "bootstrap-ran") {
 			t.Errorf("trusted diagnostics are not terminal in the captured stdout:\n%s", stdout)
+		}
+		if !strings.Contains(stdout, "courier-mise-tools=go@1.27.5, helm@4.3.3\n") {
+			t.Errorf("bootstrap stdout missing the tools diagnostic:\n%s", stdout)
+		}
+		if idx := strings.LastIndex(stdout, "courier-mise-tools="); idx != -1 && !strings.HasSuffix(strings.TrimSpace(stdout), "courier-mise-tools=go@1.27.5, helm@4.3.3") {
+			t.Errorf("tools diagnostic is not terminal in the captured stdout:\n%s", stdout)
+		}
+		if got := ParseBootstrapDiagnostics(stdout); got["courier-mise-tools"] != "go@1.27.5, helm@4.3.3" {
+			t.Errorf("parsed tools diagnostic = %q, want go@1.27.5, helm@4.3.3", got["courier-mise-tools"])
 		}
 		// The trap's rm -rf removed the materialized directory: the test's
 		// own TMPDIR is empty after the run.

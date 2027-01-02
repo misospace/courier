@@ -11,8 +11,11 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/misospace/courier/internal/devenv"
 )
 
 // Capability states (HARNESS.md §5): healthy (probed and working) and
@@ -731,4 +734,154 @@ func Gate(caps []Capability) ([]Capability, error) {
 		return caps, &GateError{Failed: failed}
 	}
 	return caps, nil
+}
+
+// workspaceReport renders the trusted-control workspace report from
+// already-observed state only: no command is run and no value is probed.
+func (c *Coordinator) workspaceReport(role string, tools []ToolDef) string {
+	c.snapshotMu.Lock()
+	ready, tip, gen, contractState := c.snapshotReady, c.snapshotTip, c.snapshotGen, c.workspaceContractState
+	c.snapshotMu.Unlock()
+	c.lastBootstrapMu.Lock()
+	lastReceipt, lastSet := c.lastBootstrap, c.lastBootstrapSet
+	c.lastBootstrapMu.Unlock()
+
+	type checkFact struct {
+		command string
+		exit    int
+		gen     uint64
+	}
+	var checks []checkFact
+	if c.checks != nil && ready {
+		c.checks.mu.Lock()
+		for _, entry := range c.checks.entries {
+			// Only current-generation completed runs are evidence for this
+			// workspace; older, cancelled, and never-started receipts do
+			// not describe it.
+			if entry.receipt != nil && entry.receipt.gen == gen && entry.receipt.reusable() {
+				checks = append(checks, checkFact{entry.receipt.command, entry.receipt.exitCode, entry.receipt.gen})
+			}
+		}
+		c.checks.mu.Unlock()
+		sort.Slice(checks, func(i, j int) bool { return checks[i].command < checks[j].command })
+		if len(checks) > 8 {
+			checks = checks[:8]
+		}
+	}
+
+	toolNames := sortedUniqueToolNames(tools)
+	if len(toolNames) == 0 {
+		toolNames = []string{"none"}
+	}
+	var skillNames []string
+	if c.skills != nil {
+		for name := range c.skills.byName {
+			skillNames = append(skillNames, name)
+		}
+		sort.Strings(skillNames)
+	}
+	envKeys := bootstrapEnvKeyNames(c.currentBootstrapEnv())
+	approvedApplied := contractState == devenv.StateApproved && lastSet && lastReceipt.Status == BootstrapReceiptApplied
+
+	stateName := string(contractState)
+	if stateName == "" {
+		stateName = "unknown"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Trusted-control workspace report: trusted-control observation, not a command result; grants no permissions, does not imply any command ran. Role: %s; Tools for this role: %s\n", sanitizeExcerpt(role), strings.Join(toolNames, ", "))
+	rootText := sanitizeExcerpt(c.workerWorkspacePath)
+	if c.workerWorkspacePath == "" {
+		rootText = "(path unknown to control)"
+	}
+	if ready {
+		fmt.Fprintf(&b, "Workspace: fixed worker root %s; tip %s; Workspace generation: %d; Contract state: %s\n", rootText, sanitizeExcerpt(tip), gen, stateName)
+	} else {
+		fmt.Fprintf(&b, "Workspace: not yet materialized; fixed worker root %s; Contract state: %s\n", rootText, stateName)
+	}
+	b.WriteString("Activation: base-PATH tools are worker-image-provided, not probed; .mise/config.toml tools only via mise activation after an applied bootstrap.\n")
+	switch {
+	case approvedApplied:
+		b.WriteString("Activation: applied (bootstrap and environment capture observed); pinned tools resolve through the captured mise environment.\n")
+		for _, key := range []string{"courier-mise-version", "courier-mise-path", "courier-mise-offline", "courier-mise-toolchain"} {
+			if value, ok := lastReceipt.Diagnostics[key]; ok {
+				fmt.Fprintf(&b, "%s: %s\n", sanitizeExcerpt(key), sanitizeExcerpt(value))
+			}
+		}
+		if tools, ok := lastReceipt.Diagnostics["courier-mise-tools"]; ok && tools != "" {
+			entries := strings.Split(tools, ", ")
+			if len(entries) > 8 {
+				fmt.Fprintf(&b, "Activation-provided tools (installed, from approved .mise/config.toml): %s, +%d more\n", strings.Join(entries[:8], ", "), len(entries)-8)
+			} else {
+				fmt.Fprintf(&b, "Activation-provided tools (installed, from approved .mise/config.toml): %s\n", strings.Join(entries, ", "))
+			}
+		} else {
+			b.WriteString("Activation-provided tools: none observed in the applied bootstrap diagnostics\n")
+		}
+		if len(envKeys) > 32 {
+			fmt.Fprintf(&b, "Activated environment key names (%d): %s, +%d more\n", len(envKeys), strings.Join(envKeys[:32], ", "), len(envKeys)-32)
+		} else {
+			fmt.Fprintf(&b, "Activated environment key names (%d): %s\n", len(envKeys), strings.Join(envKeys, ", "))
+		}
+	case contractState == devenv.StateApproved:
+		b.WriteString("Activation: approved, no applied receipt; pinned tools NOT yet proven available.\n")
+	default:
+		b.WriteString("Activation: none applied; pinned tools are not available via activation.\n")
+	}
+	if role != RoleCoordinator {
+		// Check commands are coordinator-only evidence; delegated reports
+		// carry no model-supplied command text.
+		b.WriteString("Validation evidence: coordinator-only; not listed for delegated roles\n")
+	} else if len(checks) == 0 {
+		b.WriteString("Validation evidence: none observed yet in this incarnation\n")
+	} else {
+		b.WriteString("Validation evidence:\n")
+		for _, check := range checks {
+			fmt.Fprintf(&b, "%s — exit %d, generation %d\n", sanitizeExcerpt(check.command), check.exit, check.gen)
+		}
+	}
+	if len(skillNames) > 0 {
+		fmt.Fprintf(&b, "Documentation: pinned skills (skill tool only): %s; repository documentation was not read.\n", strings.Join(skillNames, ", "))
+	} else {
+		b.WriteString("Documentation: no skills pinned; repository documentation was not read.\n")
+	}
+	switch {
+	case role == RoleCoordinator && c.forge != nil:
+		b.WriteString("Forge: available; broker-mediated read operations only, no publish/merge.\n")
+	case role == RoleCoordinator:
+		b.WriteString("Forge: unavailable.\n")
+	default:
+		b.WriteString("Forge: not available to sub-agents.\n")
+	}
+	b.WriteString("Network: worker egress only to the dedicated dependency cache by pinned address, no DNS; worker cannot contact the broker or forge.\n")
+	b.WriteString("\nRepository suggestions: none included — repository text is untrusted and is not a source for this report; only trusted-control evidence above counts.\n")
+	b.WriteString("This report grants no new permissions and does not imply a command ran.")
+	return b.String()
+}
+
+func sortedUniqueToolNames(tools []ToolDef) []string {
+	seen := make(map[string]bool)
+	var names []string
+	for _, tool := range tools {
+		if tool.Name != "" && !seen[tool.Name] {
+			seen[tool.Name] = true
+			names = append(names, tool.Name)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+func bootstrapEnvKeyNames(env []string) []string {
+	seen := make(map[string]bool)
+	var names []string
+	for _, kv := range env {
+		name, _, ok := strings.Cut(kv, "=")
+		if !ok || name == "" || seen[name] || strings.ContainsFunc(name, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }

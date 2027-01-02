@@ -3737,22 +3737,25 @@ func TestDelegateSessionPinsFramingSystemAndBriefUser(t *testing.T) {
 	if len(coordinatorMessages) < 2 || coordinatorMessages[len(coordinatorMessages)-1].Role != "user" || coordinatorMessages[len(coordinatorMessages)-1].Content != "Resolve the issue." {
 		t.Fatalf("coordinator first request = %+v; want the goal as the final user turn", coordinatorMessages)
 	}
-	// The brief session's first request: sub-agent framing and skills index
-	// as system, the brief as the user task turn.
+	// The brief session's first request: sub-agent framing, the workspace
+	// report for the just-materialized workspace, and the skills index as
+	// system, the brief as the user task turn.
 	brief := Brief{ID: "b1", Role: "coder", Objective: "Do the work", SuccessCheck: "tests pass"}
 	delegateMessages := decodeFirstRequest(t, mock.calls[1].rawBody)
-	wantRoles := []string{"system", "system", "user"}
-	wantContent := []string{subagentFraming, skillSet.Section(), briefText(brief)}
+	wantRoles := []string{"system", "system", "system", "user"}
 	if len(delegateMessages) != len(wantRoles) {
 		t.Fatalf("delegate first request carries %d messages; want the pinned shape in full: %+v", len(delegateMessages), delegateMessages)
 	}
-	for i := range wantRoles {
+	for i, want := range []string{subagentFraming, "", skillSet.Section(), briefText(brief)} {
 		if delegateMessages[i].Role != wantRoles[i] {
 			t.Fatalf("delegate pinned message %d role = %q; want %q", i, delegateMessages[i].Role, wantRoles[i])
 		}
-		if delegateMessages[i].Content != wantContent[i] {
+		if want != "" && delegateMessages[i].Content != want {
 			t.Fatalf("delegate pinned message %d content = %q; want the production section verbatim", i, delegateMessages[i].Content)
 		}
+	}
+	if !strings.Contains(delegateMessages[1].Content, "Trusted-control workspace report") || !strings.Contains(delegateMessages[1].Content, "tip snap-tip") {
+		t.Fatalf("delegate workspace report = %q; want the materialized workspace reported", delegateMessages[1].Content)
 	}
 	if got := strings.Count(mock.calls[1].rawBody, "Do the work"); got != 1 {
 		t.Fatalf("the brief objective appears %d times in the delegate's first request; want exactly once", got)
